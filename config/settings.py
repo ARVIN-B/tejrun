@@ -57,6 +57,40 @@ SOCIAL_MEDIA_CHATBOT_EVOLUTION_API_KEY = _social_chatbot_env(
 SOCIAL_MEDIA_CHATBOT_PUBLIC_BASE_URL = _social_chatbot_env(
     "SOCIAL_MEDIA_CHATBOT_PUBLIC_BASE_URL"
 ).rstrip("/")
+SOCIAL_MEDIA_CHATBOT_BUSINESS_DISCOVERY_BASE_URL = _social_chatbot_env(
+    "SOCIAL_MEDIA_CHATBOT_BUSINESS_DISCOVERY_BASE_URL"
+).rstrip("/")
+SOCIAL_MEDIA_CHATBOT_BUSINESS_DISCOVERY_API_KEY = _social_chatbot_env(
+    "SOCIAL_MEDIA_CHATBOT_BUSINESS_DISCOVERY_API_KEY"
+)
+SOCIAL_MEDIA_CHATBOT_EMBEDDING_MODEL = (
+    _social_chatbot_env("SOCIAL_MEDIA_CHATBOT_EMBEDDING_MODEL")
+    or "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+)
+SOCIAL_MEDIA_CHATBOT_EMBEDDING_BASE_URL = (
+    _social_chatbot_env("SOCIAL_MEDIA_CHATBOT_EMBEDDING_BASE_URL")
+    or "http://127.0.0.1:8092"
+).rstrip("/")
+SOCIAL_MEDIA_CHATBOT_LOCAL_EMBEDDING_MODEL_PATH = (
+    _social_chatbot_env("SOCIAL_MEDIA_CHATBOT_LOCAL_EMBEDDING_MODEL_PATH")
+    or "/var/cache/tejrun-embeddings/model"
+)
+SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_API_KEY = _social_chatbot_env(
+    "SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_API_KEY"
+)
+SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_BASE_URL = _social_chatbot_env(
+    "SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_BASE_URL"
+).rstrip("/")
+SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL = _social_chatbot_env(
+    "SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL"
+)
+SOCIAL_MEDIA_CHATBOT_RAG_TOP_K = int(
+    _social_chatbot_env("SOCIAL_MEDIA_CHATBOT_RAG_TOP_K") or "5"
+)
+SOCIAL_MEDIA_CHATBOT_MAX_RAG_CHUNKS = max(
+    100,
+    int(_social_chatbot_env("SOCIAL_MEDIA_CHATBOT_MAX_RAG_CHUNKS") or "5000"),
+)
 
 
 # Quick-start development settings - unsuitable for production
@@ -85,6 +119,7 @@ INSTALLED_APPS = [
     "django.contrib.admin",
     "django.contrib.auth",
     "django.contrib.contenttypes",
+    "django.contrib.postgres",
     "django.contrib.sessions",
     "django.contrib.messages",
     "django.contrib.staticfiles",
@@ -196,6 +231,8 @@ CELERY_TASK_DEFAULT_QUEUE = "default"
 CELERY_TASK_ROUTES = {
     "apps.article_agent.tasks.generate_article_task": {"queue": "article_generation"},
     "social_media_chatbot.process_evolution_message": {"queue": "social_chatbot"},
+    "social_media_chatbot.prepare_chatbot_knowledge": {"queue": "social_chatbot"},
+    "social_media_chatbot.cancel_site_crawl": {"queue": "social_chatbot"},
 }
 ARTICLE_AGENT_TASK_TIME_LIMIT = int(
     os.getenv("ARTICLE_AGENT_TASK_TIME_LIMIT", "87300")

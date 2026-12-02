@@ -80,8 +80,8 @@ def create_instance(chatbot):
     return _qr_data_url(result)
 
 
-def connect_instance(chatbot):
-    """Ensure an instance exists, install its webhook and retrieve a fresh QR."""
+def connect_instance(chatbot, *, configure_webhook=True):
+    """Ensure an instance exists, optionally install its webhook, and retrieve QR."""
     state_data = _request(
         "GET",
         _instance_path(chatbot, "instance/connectionState/"),
@@ -92,7 +92,8 @@ def connect_instance(chatbot):
     if state_data is None:
         qr = create_instance(chatbot)
 
-    configure_instance_webhook(chatbot)
+    if configure_webhook:
+        configure_instance_webhook(chatbot)
     state_data = _request(
         "GET",
         _instance_path(chatbot, "instance/connectionState/"),

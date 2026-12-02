@@ -38,9 +38,9 @@
 
 ## Remaining production rollout checks
 
-- [ ] Install the app-only requirements listed in
-  `apps/social_media_chatbot/requirements.txt`. The active `.venv` currently
-  lacks both `cryptography` and `qrcode`; no package was installed by Codex.
+- [x] Install the app-only requirements listed in
+  `apps/social_media_chatbot/requirements.txt` (`cryptography`, `qrcode`, and
+  `pgvector` are present in this host's `.venv`).
 - [ ] Configure `.env.social_media_chatbot` on the Django server with the
   stable Fernet key, app LLM settings, Evolution global API key, internal API
   URL, and public HTTPS URL. Do not place these values in the root `.env` or
@@ -59,12 +59,17 @@
 - [ ] Confirm database backups include the stable encryption key through a
   protected secret-management process and test recovery without exposing it.
 - [ ] Review production access logs to redact the per-bot webhook secret path.
+- [x] Install pgvector 0.8.1 for PostgreSQL 18 and create the vector extension in the Tejrun database.
+- [x] Configure the pinned multilingual MiniLM model through the isolated local ONNX embedding service; verify 384-dimensional vectors and retrieval.
+- [x] Back up the Tejrun PostgreSQL database to `/tmp/energy_project-pre-social-vector-20261201.dump` (mode 600) and apply `agents.0002` and `social_media_chatbot.0002`.
+- [ ] Create separate test bots with distinct prompts, URLs, and files; confirm each bot only retrieves chunks from its own active revision and refresh failure retains its previous revision.
 
 ## External infrastructure state
 
 - Evolution API is already running as `evoapicloud/evolution-api` version
   2.3.7 on the server, bound to loopback, with its own PostgreSQL, Redis, and
   persistent instance volume. This code does not change or recreate that stack.
-- SSH configuration for the supplied host is not available from this Windows
-  workspace, so no server files, containers, API key, or production database
-  were accessed or modified.
+- The Tejrun app env was synchronized with its RAG settings, the PostgreSQL
+  backup and migrations above were completed, and only the Tejrun web, social
+  worker, and Telegram supervisor were restarted. Business Discovery was not
+  changed during this finishing pass.

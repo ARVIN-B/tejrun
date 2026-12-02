@@ -74,8 +74,133 @@ a bot turns off its webhook but preserves the linked WhatsApp session.
   --concurrency=1`.
 - Keep the web app, Telegram supervisor, and Celery worker on the same
   app-specific environment and encryption key.
-- Monitor memory as connected Baileys accounts grow; the reported server has
-  about 2 GB total RAM. No extra Evolution containers are created by this app.
+- Monitor memory as connected Baileys accounts grow. No extra Evolution
+  containers are created by this app.
 
 The webhook URL includes a per-bot secret. Configure application and reverse
 proxy logs to redact that URL path.
+
+## Website RAG and bot activation
+
+Website URLs are sent from the Social Media Chatbot worker to the local
+Business Discovery API using the app-only variables
+`SOCIAL_MEDIA_CHATBOT_BUSINESS_DISCOVERY_BASE_URL` and
+`SOCIAL_MEDIA_CHATBOT_BUSINESS_DISCOVERY_API_KEY`. The integration uses the
+existing Business Discovery API key; keep its app-only copy in the ignored,
+mode-600 `.env.social_media_chatbot` file. A website request is added to the
+same durable, one-at-a-time queue as Info discovery jobs. Social workers poll
+the crawl asynchronously, so a long crawl does not occupy a Celery worker.
+
+Embeddings run locally in the isolated `tejrun-embedding.service`; website
+content and Telegram queries are not sent to an embedding API. It uses
+`sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` through its
+quantized ONNX CPU graph and tokenizer, pinned to a downloaded model snapshot.
+This avoids loading PyTorch in the application or shared Django environment.
+The model returns 384-dimensional vectors and accepts up to 128 tokens. Its chunker uses
+110 content tokens with 18 tokens of overlap, with page-level tokenizer
+truncation disabled before chunking. After global top-k retrieval, the app also
+includes up to three best-matching chunks from each matched source page. The
+app talks to the service on `127.0.0.1:8092`; no embedding API key is required.
+The service is limited to one CPU core, 600 MiB memory high-water mark,
+700 MiB maximum memory, and no
+swap. Knowledge chunks remain isolated by chatbot ID and active knowledge
+revision. `SOCIAL_MEDIA_CHATBOT_MAX_RAG_CHUNKS` defaults to 5000; publication
+fails atomically if a site's content exceeds that limit.
+
+If the primary chat model errors or returns an empty answer, the social chatbot
+tries the separately configured `SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_API_KEY`,
+`SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_BASE_URL`, and
+`SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL`. Keep these in the ignored,
+mode-600 `.env.social_media_chatbot` file; never print or commit the key.
+
+Keep the model runtime in `/opt/tejrun-embeddings/.venv`, separate from the
+shared Django environment used by other apps. Install
+`apps/social_media_chatbot/embedding-requirements.txt` in that virtualenv, then
+run `scripts/download_social_embedding_model.py` from the project root. The
+download script pins the model revision and fetches the AVX2 quantized ONNX
+graph and tokenizer into `/var/cache/tejrun-embeddings/model`. Install the unit
+from `deploy/systemd/tejrun-embedding.service`, enable it, and wait for its
+`/health` endpoint to report 384 dimensions before restarting the social
+worker. The unit denies non-loopback network traffic and runs in offline mode
+after the model download. Keep PyTorch and `sentence-transformers` out of the
+shared Django environment; the isolated runtime needs only NumPy, ONNX Runtime,
+and Tokenizers.
+
+Migration `0003_local_embedding_384` alters only the
+`social_media_chatbot_chatbotknowledgechunk.embedding` column from 1536 to 384
+dimensions. It does not truncate application tables or touch other apps'
+tables. Take a full database backup before applying the migration. The
+knowledge-chunk table was empty at migration time, so no embeddings needed to
+be converted. The existing Business Discovery crawl result can then be
+re-indexed without crawling the site again.
+
+Install the app-only requirements before starting Django/Celery. PostgreSQL
+must have the pgvector server extension installed and available to the Django
+database role; migration `apps.social_media_chatbot.0002` enables it and adds
+the vector table/index. Back up the Tejrun database before running migrations.
+Apply the normal Django migrations during rollout; this source change does not
+run migrations. Restart Django and the `social_chatbot` Celery worker after
+deploying code changes so they load the updated URLconf and task definitions.
+On the current Tejrun host, the full database backup and migrations have been
+completed. The local embedding health check, token chunking, vector dimensions,
+and database retrieval were verified. A deeper audit of the cached 329-URL
+crawl found 296 WordPress error pages and 33 pages with usable content. The
+social app skips those error pages and marks the bot `crawl_incomplete`; it does
+not mistake the crawl's `completed` status or `page_limit_reached=false` for
+proof that every response contained page content. One diagnostic crawl through
+the supported queue API returned the same 329 URLs and same 296 error pages;
+its 33 usable pages matched the previous result. The 33 usable pages are
+indexed into 4121 chunks in revision 3. The `tejrun` bot is active and ready
+with a partial-crawl warning. The web app, social worker, Telegram supervisor,
+embedding service, and article worker were confirmed running. The social
+chatbot's own knowledge index was rebuilt; no other production app tables or
+Business Discovery code were changed. The shared Tejrun web service and Social
+chatbot workers were restarted to load the updated code; the Article worker
+was left running.
+
+Quick verification on the host:
+
+```bash
+curl -fsS http://127.0.0.1:8092/health
+curl -fsS http://127.0.0.1:8092/embeddings \
+  -H 'Content-Type: application/json' \
+  -d '{"input":["فروش تجهیزات خورشیدی و باتری برق اضطراری"]}'
+```
+
+To verify retrieval against a bot's published index, run Django shell and use
+its database ID:
+
+```python
+from apps.agents.models import Chatbot
+from apps.social_media_chatbot.infrastructure.ai.knowledge import retrieve_knowledge_context
+
+bot = Chatbot.objects.get(pk=3)  # replace with the bot ID
+hits = retrieve_knowledge_context(
+    bot.pk,
+    bot.knowledge_revision,
+    "این کسب‌وکار چه خدماتی ارائه می‌کند؟",
+)
+print([(hit["title"], hit["url"]) for hit in hits])
+```
+
+Bot creation with a website stores the bot as inactive, then queues site
+crawling, file indexing, and atomic vector-index publication. Bots without a
+website skip Business Discovery. Markdown and UTF-8 text uploads up to 5 MiB
+are also indexed. Bots without a website or uploaded file activate immediately.
+The dashboard reports queued/crawling/indexing/ready/failed state and refreshes
+while work is pending. A bot becomes active after indexing completes; a
+failure preserves its previous vector revision and leaves it disabled.
+
+Site-crawl polling uses the returned `status_url` and `result_url` on an
+8-second interval while the job is queued or running. A refresh that replaces
+an in-flight request asks Business Discovery to stop the earlier crawl and
+polls until it reaches a terminal state. If the result reports
+`page_limit_reached=true`, the returned pages are still indexed and the
+dashboard warns that some site content may be missing.
+
+The management-page refresh action disables one bot, queues a new crawl, and
+publishes a replacement revision only after the crawl and embedding succeed.
+Normal enable/disable toggles use the saved revision and never trigger another
+crawl. Existing bots from before this migration keep their legacy page-fetch
+fallback until the owner runs refresh once; afterwards they use the persistent
+index.

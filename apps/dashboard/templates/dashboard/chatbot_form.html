@@ -32,7 +32,7 @@
             <p id="evolution-setup-note" class="chatbot-notice" hidden>
                 با ذخیره، برای این بات یک Instance مستقل ساخته می‌شود و QR اتصال نمایش داده خواهد شد.
             </p>
-            {% if chatbot.knowledge_markdown %}<p class="knowledge-file-status">برای این بات محتوای Markdown ذخیره شده است. با بارگذاری فایل جدید جایگزین می‌شود.</p>{% endif %}
+            {% if chatbot.knowledge_markdown %}<p class="knowledge-file-status">برای این بات یک فایل دانش ذخیره شده است. بارگذاری فایل جدید، نسخهٔ دانش بات را بازسازی می‌کند.</p>{% endif %}
             <div class="chatbot-form-actions">
                 <button type="submit" class="create-chatbot-button">{% if is_create %}ساخت بات{% else %}ذخیره تغییرات{% endif %}</button>
                 <a href="{% url 'social_media_chatbots' %}" class="chatbot-cancel-link">انصراف</a>

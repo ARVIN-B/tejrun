@@ -45,6 +45,7 @@ class ChatView(APIView):
             pk=serializer.validated_data["bot_id"],
             owner=request.user,
             is_active=True,
+            knowledge_status=ChatbotConfig.KNOWLEDGE_READY,
             social_media__in=("telegram", "whatsapp"),
         ).first()
         if config is None:
@@ -79,6 +80,7 @@ def evolution_whatsapp_webhook(request, chatbot_id: int, secret: str):
         pk=chatbot_id,
         social_media="whatsapp",
         is_active=True,
+        knowledge_status=ChatbotConfig.KNOWLEDGE_READY,
     )
     if not constant_time_compare(config.social_webhook_secret, secret):
         return HttpResponse(status=404)

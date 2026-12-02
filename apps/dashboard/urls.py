@@ -34,6 +34,11 @@ urlpatterns = [
         name="social_media_chatbot_toggle",
     ),
     path(
+        "social-media-agent/chatbots/<int:chatbot_id>/refresh-knowledge/",
+        chatbot_views.chatbot_refresh_knowledge,
+        name="social_media_chatbot_refresh_knowledge",
+    ),
+    path(
         "social-media-agent/chatbots/<int:chatbot_id>/whatsapp-connect/",
         chatbot_views.chatbot_whatsapp_connect,
         name="social_media_chatbot_whatsapp_connect",

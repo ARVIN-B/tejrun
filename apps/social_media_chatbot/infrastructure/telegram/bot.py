@@ -98,6 +98,7 @@ class TelegramBot:
                 pk=self.config.bot_id,
                 social_media="telegram",
                 is_active=True,
+                knowledge_status=ChatbotConfig.KNOWLEDGE_READY,
             ).first()
 
         return await load()

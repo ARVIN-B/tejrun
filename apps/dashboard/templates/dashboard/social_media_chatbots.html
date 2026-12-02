@@ -5,6 +5,7 @@
 {% block title %}Social Media Agent | AI Agent Platform{% endblock %}
 
 {% block content %}
+{% if has_pending_knowledge %}<meta http-equiv="refresh" content="20">{% endif %}
 
 <div class="dashboard-page chatbot-management-page">
 
@@ -363,7 +364,7 @@
 
                                 <form method="post" action="{% url 'social_media_chatbot_toggle' chatbot.id %}">
                                     {% csrf_token %}
-                                    <button type="submit" class="status-toggle {% if chatbot.is_active %}is-active{% endif %}" aria-label="تغییر وضعیت {{ chatbot.name }}">
+                                    <button type="submit" class="status-toggle {% if chatbot.is_active %}is-active{% endif %}" aria-label="تغییر وضعیت {{ chatbot.name }}" {% if not chatbot.is_active and chatbot.knowledge_status != "ready" %}disabled{% endif %}>
 
                                     <span class="toggle-track">
                                         <span class="toggle-thumb"></span>
@@ -382,6 +383,18 @@
                                     </span>
                                     </button>
                                 </form>
+
+                                <span class="knowledge-status-label">
+                                    {% if chatbot.knowledge_status == "queued" %}در صف آماده‌سازی دانش
+                                    {% elif chatbot.knowledge_status == "crawling" %}در حال استخراج سایت
+                                    {% elif chatbot.knowledge_status == "indexing" %}در حال ساخت پایگاه دانش
+                                    {% elif chatbot.knowledge_status == "failed" %}آماده‌سازی ناموفق
+                                    {% elif chatbot.website_url and not chatbot.knowledge_revision %}نیازمند دریافت اطلاعات سایت
+                                    {% else %}پایگاه دانش آماده{% endif %}
+                                </span>
+                                {% if chatbot.knowledge_error == "page_limit_reached" or chatbot.knowledge_error == "crawl_incomplete" %}
+                                <small role="status">بخشی از صفحات خالی، خطادار یا بالاتر از سقف crawl بودند و وارد پایگاه دانش نشدند.</small>
+                                {% elif chatbot.knowledge_error %}<small role="status">آماده‌سازی دانش ناموفق بود ({{ chatbot.knowledge_error }})</small>{% endif %}
 
                             </td>
 
@@ -422,6 +435,21 @@
                                             />
                                         </svg>
                                     </a>
+
+                                    {% if chatbot.website_url or chatbot.knowledge_filename %}
+                                    {% if chatbot.knowledge_status == "queued" or chatbot.knowledge_status == "crawling" or chatbot.knowledge_status == "indexing" %}
+                                    <button type="button" class="table-action edit-action" title="آماده‌سازی در جریان است" disabled>
+                                        در حال آماده‌سازی
+                                    </button>
+                                    {% else %}
+                                    <form method="post" action="{% url 'social_media_chatbot_refresh_knowledge' chatbot.id %}">
+                                        {% csrf_token %}
+                                        <button type="submit" class="table-action edit-action" title="بازسازی اطلاعات سایت">
+                                            تازه‌سازی
+                                        </button>
+                                    </form>
+                                    {% endif %}
+                                    {% endif %}
 
 
                                     <form method="post" action="{% url 'social_media_chatbot_delete' chatbot.id %}" onsubmit="return confirm('این بات حذف شود؟');">
@@ -527,5 +555,11 @@
     </footer>
 
 </div>
+
+{% if has_pending_knowledge %}
+<script>
+  window.setTimeout(() => window.location.reload(), 20000);
+</script>
+{% endif %}
 
 {% endblock %}

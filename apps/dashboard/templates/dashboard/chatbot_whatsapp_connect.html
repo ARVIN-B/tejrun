@@ -16,6 +16,14 @@
         {% if messages %}
             {% for message in messages %}<div class="chatbot-notice" role="status">{{ message }}</div>{% endfor %}
         {% endif %}
+        {% if knowledge_pending %}
+            <meta http-equiv="refresh" content="20">
+            <div class="chatbot-notice" role="status">اطلاعات بات در صف آماده‌سازی است؛ پس از تکمیل فعال می‌شود.</div>
+        {% elif knowledge_failed %}
+            <div class="chatbot-notice" role="alert">آماده‌سازی دانش ناموفق بود. خطا را در فهرست بات‌ها ببینید و تازه‌سازی را دوباره اجرا کنید.</div>
+        {% elif chatbot.is_active %}
+            <div class="chatbot-notice" role="status">پایگاه دانش آماده است و بات فعال شد.</div>
+        {% endif %}
 
         <section class="chatbot-qr-card" aria-live="polite">
             <p>وضعیت اتصال: <strong>{{ chatbot.get_whatsapp_connection_state_display }}</strong></p>

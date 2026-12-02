@@ -64,7 +64,9 @@ class TelegramBotManager:
                 updated_at=chatbot.updated_at.isoformat(),
             )
             for chatbot in Chatbot.objects.filter(
-                social_media="telegram", is_active=True
+                social_media="telegram",
+                is_active=True,
+                knowledge_status=Chatbot.KNOWLEDGE_READY,
             ).only("id", "telegram_bot_token", "updated_at")
         ]
 

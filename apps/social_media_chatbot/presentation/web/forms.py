@@ -13,9 +13,9 @@ class ChatbotForm(forms.ModelForm):
         help_text="در ویرایش خالی بماند تا کلید ذخیره‌شده حفظ شود.",
     )
     knowledge_file = forms.FileField(
-        label="فایل دانش Markdown (اختیاری)",
+        label="فایل دانش متنی (اختیاری)",
         required=False,
-        widget=forms.ClearableFileInput(attrs={"accept": ".md,text/markdown,text/plain"}),
+        widget=forms.ClearableFileInput(attrs={"accept": ".md,.txt,text/markdown,text/plain"}),
     )
 
     class Meta:
@@ -62,10 +62,18 @@ class ChatbotForm(forms.ModelForm):
     def clean_knowledge_file(self):
         uploaded = self.cleaned_data.get("knowledge_file")
         if uploaded:
-            if not uploaded.name.lower().endswith(".md"):
-                raise forms.ValidationError("فقط فایل با پسوند .md پذیرفته می‌شود.")
-            if uploaded.size > 2 * 1024 * 1024:
-                raise forms.ValidationError("حجم فایل Markdown نباید بیشتر از ۲ مگابایت باشد.")
+            if not uploaded.name.lower().endswith((".md", ".txt")):
+                raise forms.ValidationError("فقط فایل متنی با پسوند .md یا .txt پذیرفته می‌شود.")
+            if uploaded.size > 5 * 1024 * 1024:
+                raise forms.ValidationError("حجم فایل متنی نباید بیشتر از ۵ مگابایت باشد.")
+            try:
+                content = uploaded.read().decode("utf-8-sig")
+            except UnicodeDecodeError as exc:
+                raise forms.ValidationError("فایل باید متن UTF-8 باشد.") from exc
+            finally:
+                uploaded.seek(0)
+            if not content.strip():
+                raise forms.ValidationError("فایل دانش نباید خالی باشد.")
         return uploaded
 
     def clean(self):
@@ -86,6 +94,11 @@ class ChatbotForm(forms.ModelForm):
             settings.SOCIAL_MEDIA_CHATBOT_DEFAULT_BASE_URL,
         )):
             self.add_error(None, "تنظیمات مدل هوش مصنوعی باید در فایل env اختصاصی Social Chatbot کامل شود.")
+        if cleaned.get("website_url") and not all((
+            settings.SOCIAL_MEDIA_CHATBOT_BUSINESS_DISCOVERY_BASE_URL,
+            settings.SOCIAL_MEDIA_CHATBOT_BUSINESS_DISCOVERY_API_KEY,
+        )):
+            self.add_error(None, "آدرس و کلید Business Discovery باید در env اختصاصی Social Chatbot تنظیم شود.")
         if not settings.SOCIAL_MEDIA_CHATBOT_ENCRYPTION_KEY:
             self.add_error(None, "کلید رمزگذاری بات‌ها را در SOCIAL_MEDIA_CHATBOT_ENCRYPTION_KEY تنظیم کن.")
         return cleaned
@@ -102,6 +115,7 @@ class ChatbotForm(forms.ModelForm):
         upload = self.cleaned_data.get("knowledge_file")
         if upload:
             chatbot.knowledge_markdown = upload.read().decode("utf-8-sig")
+            chatbot.knowledge_filename = upload.name[:255]
         if commit:
             chatbot.save()
             self.save_m2m()

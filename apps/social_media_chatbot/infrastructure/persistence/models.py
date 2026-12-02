@@ -1,5 +1,6 @@
 from django.db import models
 from django.utils import timezone
+from pgvector.django import HnswIndex, VectorField
 
 from apps.agents.models import Chatbot
 
@@ -144,3 +145,38 @@ class InboundMessageEvent(models.Model):
         return self.status == self.STATUS_PROCESSING and (
             timezone.now() - self.updated_at
         ).total_seconds() > minutes * 60
+
+
+class ChatbotKnowledgeChunk(models.Model):
+    SOURCE_WEBSITE = "website"
+    SOURCE_FILE = "file"
+    SOURCE_CHOICES = (
+        (SOURCE_WEBSITE, "Website"),
+        (SOURCE_FILE, "Uploaded file"),
+    )
+
+    chatbot = models.ForeignKey(
+        Chatbot,
+        on_delete=models.CASCADE,
+        related_name="knowledge_chunks",
+    )
+    revision = models.PositiveIntegerField()
+    source_type = models.CharField(max_length=20, choices=SOURCE_CHOICES)
+    source_url = models.URLField(max_length=2000, blank=True)
+    source_title = models.CharField(max_length=500, blank=True)
+    content = models.TextField()
+    embedding = VectorField(dimensions=384)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [
+            models.Index(
+                fields=("chatbot", "revision"),
+                name="social_kchunk_bot_rev_idx",
+            ),
+            HnswIndex(
+                name="social_kchunk_embed_hnsw",
+                fields=("embedding",),
+                opclasses=("vector_cosine_ops",),
+            ),
+        ]

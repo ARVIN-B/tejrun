@@ -19,6 +19,12 @@ class Agent(models.Model):
 
 
 class Chatbot(models.Model):
+    KNOWLEDGE_QUEUED = "queued"
+    KNOWLEDGE_CRAWLING = "crawling"
+    KNOWLEDGE_INDEXING = "indexing"
+    KNOWLEDGE_READY = "ready"
+    KNOWLEDGE_FAILED = "failed"
+
     SOCIAL_MEDIA_CHOICES = [
         ("telegram", "Telegram"),
         ("whatsapp", "WhatsApp"),
@@ -82,6 +88,23 @@ class Chatbot(models.Model):
     brand_name = models.CharField(max_length=150, blank=True)
     website_url = models.URLField(blank=True)
     knowledge_markdown = models.TextField(blank=True)
+    knowledge_filename = models.CharField(max_length=255, blank=True)
+    knowledge_status = models.CharField(
+        max_length=20,
+        default="ready",
+        choices=(
+            ("queued", "Queued"),
+            ("crawling", "Crawling website"),
+            ("indexing", "Building knowledge index"),
+            ("ready", "Ready"),
+            ("failed", "Failed"),
+        ),
+    )
+    knowledge_generation = models.PositiveIntegerField(default=0)
+    knowledge_revision = models.PositiveIntegerField(default=0)
+    knowledge_request_id = models.CharField(max_length=200, blank=True)
+    site_crawl_job_id = models.CharField(max_length=64, blank=True)
+    knowledge_error = models.CharField(max_length=255, blank=True)
 
     system_prompt = models.TextField(
         blank=True,
