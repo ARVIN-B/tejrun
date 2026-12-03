@@ -4,7 +4,7 @@ from django.contrib.auth import get_user_model
 from django.test import TestCase
 from django.urls import reverse
 
-from apps.article_agent.models import Article, ArticleJob, JobStatus
+from apps.article_agent.models import Article, ArticleJob, ArticleSection, JobStatus
 
 
 class ArticleJobEndpointTests(TestCase):
@@ -40,6 +40,48 @@ class ArticleJobEndpointTests(TestCase):
         self.assertEqual(job.request_payload["brand_name"], "انرژی نو")
 
     @patch("apps.article_agent.presentation.web.views.generate_article_task.apply_async")
+    def test_create_job_persists_audience_intent_and_editorial_context(self, apply_async) -> None:
+        response = self.client.post(
+            reverse("article_job_create"),
+            {
+                "title": "راهنمای خرید",
+                "word_count": 1200,
+                "headings": ["مقدمه"],
+                "keywords": "راهنمای خرید",
+                "audience": "مدیران خرید",
+                "seo_intent": "commercial",
+                "editorial_context": "فقط از داده‌های تأییدشده استفاده کن.",
+            },
+        )
+
+        self.assertEqual(response.status_code, 201)
+        job = ArticleJob.objects.get()
+        self.assertEqual(job.request_payload["audience"], "مدیران خرید")
+        self.assertEqual(job.request_payload["seo_intent"], "commercial")
+        self.assertEqual(
+            job.request_payload["editorial_context"],
+            "فقط از داده‌های تأییدشده استفاده کن.",
+        )
+
+    @patch("apps.article_agent.presentation.web.views.generate_article_task.apply_async")
+    def test_blank_audience_defaults_to_general_readers(self, apply_async) -> None:
+        response = self.client.post(
+            reverse("article_job_create"),
+            {
+                "title": "راهنما",
+                "word_count": 1200,
+                "headings": ["مقدمه"],
+                "keywords": "",
+                "audience": "",
+            },
+        )
+
+        self.assertEqual(response.status_code, 201)
+        job = ArticleJob.objects.get()
+        self.assertEqual(job.request_payload["audience"], "general readers")
+        apply_async.assert_called_once()
+
+    @patch("apps.article_agent.presentation.web.views.generate_article_task.apply_async")
     def test_create_job_rejects_overlong_brand_name(self, apply_async) -> None:
         response = self.client.post(
             reverse("article_job_create"),
@@ -67,6 +109,7 @@ class ArticleJobEndpointTests(TestCase):
         self.assertEqual(response.status_code, 200)
         job.refresh_from_db()
         self.assertEqual(job.status, JobStatus.CANCELLED)
+        self.assertIsNotNone(job.completed_at)
 
     def test_article_dashboard_has_accessible_modal_live_progress_and_empty_state(self) -> None:
         response = self.client.get(reverse("article_agent"))
@@ -81,6 +124,7 @@ class ArticleJobEndpointTests(TestCase):
         job = ArticleJob.objects.create(
             article=article,
             result_payload={"article": {"seo_metadata": {"meta_title": "Title", "meta_description": "Description"}, "specialist_reviews": [{"role": "seo"}], "content_warnings": ["unsupported_operational_claim: sanitized"]}},
+            request_payload={"audience": "Readers", "seo_intent": "commercial"},
         )
         response = self.client.get(reverse("article_job_status", args=[job.pk]))
         self.assertEqual(response.status_code, 200)
@@ -88,6 +132,42 @@ class ArticleJobEndpointTests(TestCase):
         self.assertEqual(response.json()["seo_metadata"]["meta_title"], "Title")
         self.assertEqual(response.json()["specialist_reviews"], [{"role": "seo"}])
         self.assertEqual(response.json()["content_warnings"], ["unsupported_operational_claim: sanitized"])
+        self.assertEqual(response.json()["audience"], "Readers")
+        self.assertEqual(response.json()["seo_intent"], "commercial")
+
+    def test_quality_gate_failure_status_exposes_failed_sections_and_actionable_fixes(self) -> None:
+        article = Article.objects.create(
+            owner=self.user, title="Status", word_count=1000,
+            headings=["مقدمه", "بخش فنی"], keywords=[],
+        )
+        job = ArticleJob.objects.create(
+            article=article,
+            status=JobStatus.FAILED,
+            error_code="quality_gate_failed",
+            error_message="PipelineQualityError: article_quality_gate_failed:section_reviews_passed",
+            execution_version=2,
+        )
+        ArticleSection.objects.create(
+            article=article,
+            position=1,
+            heading="بخش فنی",
+            execution_version=2,
+            review_payload={
+                "passed": False,
+                "required_fixes": ["ادعای بدون منبع را حذف کنید."],
+            },
+        )
+
+        response = self.client.get(reverse("article_job_status", args=[job.pk]))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["error_code"], "quality_gate_failed")
+        self.assertEqual(response.json()["failed_sections"], [{
+            "position": 1,
+            "heading": "بخش فنی",
+            "required_fixes": ["ادعای بدون منبع را حذف کنید."],
+        }])
+        self.assertIn("کنترل کیفیت", response.json()["failure_summary"])
 
     @patch("apps.article_agent.presentation.web.views.generate_article_task.apply_async")
     def test_failed_job_can_be_retried_but_completed_job_cannot(self, apply_async) -> None:

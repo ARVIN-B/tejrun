@@ -102,24 +102,41 @@ class QualityGate:
                 ]
             )
         ).casefold()
+        unit_words = {
+            **{
+                f"section:{getattr(section, 'section_index', index)}": WordCounter.count_text(section.content)
+                for index, section in enumerate(sections)
+            },
+            "conclusion": WordCounter.count_text(payload.get("conclusion", "")),
+            "faq": WordCounter.count_faq(payload.get("FAQ", [])),
+            "common_mistakes": WordCounter.count_text(payload.get("common_mistakes", "")),
+            "applications": WordCounter.count_text(payload.get("applications", "")),
+        }
         checks = {
             "headings_preserved": headings == request.headings,
             "headings_unique": len(headings)
             == len(set(item.casefold() for item in headings)),
             "sections_non_empty": all(section.content.strip() for section in sections),
-            # "word_count_within_tolerance": abs(word_count - request.word_count)
-            # / request.word_count
-            # <= self.tolerance,
-            "word_count_within_tolerance": True,
-            "conclusion_present": bool(payload.get("conclusion")),
-            "faq_exactly_four": isinstance(payload.get("FAQ"), list)
-            and len(payload["FAQ"]) == 4
-            and all(
-                item.get("question", "").strip() and item.get("answer", "").strip()
-                for item in payload["FAQ"]
+            "word_count_within_tolerance": abs(word_count - request.word_count)
+            / max(1, request.word_count)
+            <= self.tolerance,
+            "conclusion_present": (
+                bool(payload.get("conclusion"))
+                if budget is None
+                or any(item.unit_id == "conclusion" for item in budget.allocations)
+                else any(ArticlePlanner._is_conclusion_heading(item) for item in request.headings)
             ),
-            "common_mistakes_present": bool(payload.get("common_mistakes")),
-            "applications_present": bool(payload.get("applications")),
+            "faq_well_formed": not payload.get("FAQ")
+            or (
+                isinstance(payload.get("FAQ"), list)
+                and len(payload["FAQ"]) == 4
+                and all(
+                    isinstance(item, dict)
+                    and item.get("question", "").strip()
+                    and item.get("answer", "").strip()
+                    for item in payload["FAQ"]
+                )
+            ),
             "no_critical_issues": not critical_issues,
             "section_reviews_passed": reviews_passed,
             "article_review_passed": article_review_passed,
@@ -127,13 +144,13 @@ class QualityGate:
                 WordCounter.normalize(keyword).casefold() in article_text
                 for keyword in request.keywords
             ),
-            # "unit_budgets_valid": budget is None
-            # or all(
-            #     item.status == "accepted"
-            #     and item.minimum_words <= item.generated_words <= item.maximum_words
-            #     for item in budget.allocations
-            # ),
-            "unit_budgets_valid": True,
+            "unit_budgets_valid": budget is None
+            or all(
+                item.status == "accepted"
+                and item.generated_words > 0
+                and unit_words.get(item.unit_id) is not None
+                for item in budget.allocations
+            ),
         }
         return QualityReport(
             passed=all(checks.values()),
@@ -252,6 +269,10 @@ class ArticlePipeline:
         accepted: list[SectionDraft] = []
         reviews = []
         publication_warnings: list[str] = []
+        if research.status != "available":
+            publication_warnings.append(
+                "External research was not available; verify current, technical, legal, and numerical claims and add sources before publishing."
+            )
         for section in plan.sections:
             await self._ensure_not_cancelled()
             if section.index in completed_sections:
@@ -275,7 +296,7 @@ class ArticlePipeline:
                     plan, section, memory, research, style
                 ),
                 lambda generated, allocation: self.writer.repair(
-                    plan, section, generated, allocation, style
+                    plan, section, generated, allocation, style, research
                 ),
             )
             draft = SectionDraft(
@@ -294,7 +315,7 @@ class ArticlePipeline:
                 f"section:{section.index}",
                 draft.content,
                 lambda generated, allocation: self.writer.repair(
-                    plan, section, generated, allocation, style
+                    plan, section, generated, allocation, style, research
                 ),
             )
             draft = SectionDraft(
@@ -330,68 +351,32 @@ class ArticlePipeline:
         await self.update_stage(
             "writing",
             68,
-            "Generating conclusion and practical sections",
+            "Generating only requested article content",
             len(plan.sections),
         )
-        payload = self._checkpoint_payload(checkpoint)
-        if payload:
-            budget_manager.restore_accepted(
-                "conclusion", WordCounter.count_text(payload["conclusion"])
-            )
-            budget_manager.restore_accepted(
-                "faq", WordCounter.count_faq(payload["FAQ"])
-            )
-            budget_manager.restore_accepted(
-                "common_mistakes", WordCounter.count_text(payload["common_mistakes"])
-            )
-            budget_manager.restore_accepted(
-                "applications", WordCounter.count_text(payload["applications"])
-            )
-        else:
-
-            faq_allocation = budget_manager.reserve("faq")
-
-            faq_entries = await self.supplement_writer.generate_faq(
-                plan,
-                memory,
-                faq_allocation,
-            )
-
-            # فقط ثبت تعداد کلمات؛ بدون بررسی حداقل یا حداکثر
-            budget_manager.accept(
-                "faq",
-                WordCounter.count_faq(faq_entries),
-            )
-
-            payload = {
-                "conclusion": await budget_manager.generate_and_accept(
+        checkpoint_payload = self._checkpoint_payload(checkpoint)
+        payload = {
+            "conclusion": "",
+            "FAQ": [],
+            "common_mistakes": "",
+            "applications": "",
+        }
+        if any(item.unit_id == "conclusion" for item in plan.budget.allocations):
+            if checkpoint_payload and checkpoint_payload.get("conclusion"):
+                payload["conclusion"] = checkpoint_payload["conclusion"]
+                budget_manager.restore_accepted(
+                    "conclusion", WordCounter.count_text(payload["conclusion"])
+                )
+            else:
+                payload["conclusion"] = await budget_manager.generate_and_accept(
                     "conclusion",
-                    lambda: self.supplement_writer.generate(plan, memory, "conclusion"),
-                    lambda generated, allocation: self.supplement_writer.repair(
-                        plan, memory, "conclusion", generated, allocation
-                    ),
-                ),
-                # "FAQ": self._parse_faq(faq_text),
-                "FAQ": faq_entries,
-                "common_mistakes": await budget_manager.generate_and_accept(
-                    "common_mistakes",
                     lambda: self.supplement_writer.generate(
-                        plan, memory, "common_mistakes"
+                        plan, memory, "conclusion", research
                     ),
                     lambda generated, allocation: self.supplement_writer.repair(
-                        plan, memory, "common_mistakes", generated, allocation
+                        plan, memory, "conclusion", generated, allocation, research
                     ),
-                ),
-                "applications": await budget_manager.generate_and_accept(
-                    "applications",
-                    lambda: self.supplement_writer.generate(
-                        plan, memory, "applications"
-                    ),
-                    lambda generated, allocation: self.supplement_writer.repair(
-                        plan, memory, "applications", generated, allocation
-                    ),
-                ),
-            }
+                )
         payload, payload_safety_findings = self._sanitize_payload(plan, payload, research)
         publication_warnings.extend(self._warning_texts(payload_safety_findings))
         # Persist the sanitised checkpoint as well.  A retry must never revive
@@ -418,7 +403,9 @@ class ArticlePipeline:
         await self.update_stage(
             "editing", 87, "Editing accepted sections", len(plan.sections)
         )
-        edited = await self.final_editor.edit(plan, accepted, article_review, style)
+        edited = await self.final_editor.edit(
+            plan, accepted, article_review, style, research
+        )
         edited_indexes = [
             section.section_index
             for section, prior in zip(edited, accepted, strict=True)
@@ -431,7 +418,7 @@ class ArticlePipeline:
                 f"section:{section.section_index}",
                 section.content,
                 lambda generated, allocation: self.writer.repair(
-                    plan, section_plan, generated, allocation, style
+                    plan, section_plan, generated, allocation, style, research
                 ),
             )
             section.content, section.word_count = (
@@ -510,9 +497,17 @@ class ArticlePipeline:
         # introduce a new unsupported claim.  Run the deterministic fallback
         # once more on exactly those persisted units before article review and
         # rendering; no additional whole-article context is introduced.
+        before_post_review_safety = {
+            section.section_index: section.content for section in edited
+        }
         edited, post_review_safety_findings = self._sanitize_sections(
             plan, edited, research
         )
+        final_sanitized_indexes = {
+            section.section_index
+            for section in edited
+            if section.content != before_post_review_safety.get(section.section_index)
+        }
         publication_warnings.extend(self._warning_texts(post_review_safety_findings))
         for section in edited:
             if any(
@@ -520,6 +515,45 @@ class ArticlePipeline:
                 for finding in post_review_safety_findings
             ):
                 await self.persist_section(section, {"publication_safety_sanitized": True})
+
+        # A safety rewrite can remove a sentence after the previous section
+        # review. Recheck the exact text that will be rendered so a finding
+        # about a removed sentence cannot fail the quality gate.
+        for index in sorted(final_sanitized_indexes):
+            section = edited[index]
+            final_review = await self.reviewer.review(
+                plan,
+                plan.sections[index],
+                section,
+                memory,
+                style,
+                research,
+            )
+            final_review = self._merge_section_findings(
+                final_review,
+                self._content_safety().inspect_section(plan, section, research),
+            )
+            if final_review.passed and getattr(self, "specialist_reviewer", None):
+                final_review = merge_specialist_findings(
+                    final_review,
+                    await self.specialist_reviewer.review_section(
+                        plan, plan.sections[index], section, memory, style, research
+                    ),
+                )
+            post_edit_reviews[index] = final_review
+            await self.persist_section(
+                section,
+                {
+                    "edited": True,
+                    "passed": final_review.passed,
+                    "score": final_review.score,
+                    "required_fixes": final_review.required_fixes,
+                    "issues": [asdict(issue) for issue in final_review.issues],
+                    "specialist_opinions": [
+                        asdict(opinion) for opinion in final_review.specialist_opinions
+                    ],
+                },
+            )
 
         
         
@@ -560,8 +594,7 @@ class ArticlePipeline:
             edited,
             payload,
             critical,
-            # all(review.passed for review in post_edit_reviews),
-            True,
+            all(review.passed for review in post_edit_reviews),
             plan.budget,
             final_article_review.passed,
             publication_warnings,
@@ -577,21 +610,12 @@ class ArticlePipeline:
 
 
 
-        # if not report.passed:
-        #     raise PipelineQualityError(
-        #         "; ".join(key for key, value in report.checks.items() if not value)
-        #     )
-
         if not report.passed:
-            import logging
-
             failed_checks = [
                 key for key, value in report.checks.items() if not value
             ]
-
-            logging.getLogger(__name__).warning(
-                "Accepting article despite quality gate failures: %s",
-                failed_checks,
+            raise PipelineQualityError(
+                "article_quality_gate_failed:" + ",".join(failed_checks)
             )
 
 
@@ -623,6 +647,7 @@ class ArticlePipeline:
             "specialist_reviews": [
                 asdict(opinion) for opinion in final_article_review.specialist_opinions
             ],
+            "editorial_review": asdict(final_article_review),
             "content_warnings": report.warnings,
         }
         if self.metadata_service:
@@ -650,18 +675,23 @@ class ArticlePipeline:
                 section.index,
             )
             try:
-                review = await self.reviewer.review(plan, section, draft, memory, style)
-                if getattr(self, "specialist_reviewer", None):
+                review = await self.reviewer.review(
+                    plan, section, draft, memory, style, research
+                )
+                review = self._merge_section_findings(
+                    review,
+                    self._content_safety().inspect_section(plan, draft, research),
+                )
+                # Run expensive role-specific reviews only after the general
+                # reviewer accepts the prose. During a revision cycle they
+                # would repeatedly judge drafts already known to need changes.
+                if review.passed and getattr(self, "specialist_reviewer", None):
                     review = merge_specialist_findings(
                         review,
                         await self.specialist_reviewer.review_section(
                             plan, section, draft, memory, style, research
                         ),
                     )
-                review = self._merge_section_findings(
-                    review,
-                    self._content_safety().inspect_section(plan, draft, research),
-                )
             except ValueError as exc:
                 import logging
 
@@ -690,7 +720,7 @@ class ArticlePipeline:
                 section.index,
             )
             draft = await self.reviser.revise(
-                plan, section, draft, review, memory, style
+                plan, section, draft, review, memory, style, research
             )
         raise AssertionError("unreachable")
 
@@ -846,8 +876,9 @@ class ArticlePipeline:
             candidate["FAQ"], list
         ):
             return None
-        if len(candidate["FAQ"]) != 4 or not all(
-            isinstance(item, dict) for item in candidate["FAQ"]
+        if candidate["FAQ"] and (
+            len(candidate["FAQ"]) != 4
+            or not all(isinstance(item, dict) for item in candidate["FAQ"])
         ):
             return None
         return candidate

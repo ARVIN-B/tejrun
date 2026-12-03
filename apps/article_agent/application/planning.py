@@ -26,7 +26,10 @@ class ArticlePlanner:
         self.policy = policy or PlanningPolicy()
 
     def create_plan(self, request: ArticleRequest) -> ArticlePlan:
-        budget = self._create_budget(request)
+        has_conclusion_heading = any(
+            self._is_conclusion_heading(heading) for heading in request.headings
+        )
+        budget = self._create_budget(request, include_conclusion=not has_conclusion_heading)
         sections = [
             SectionPlan(
                 index=index,
@@ -39,7 +42,9 @@ class ArticlePlanner:
                 target_words=allocation.target_words,
                 minimum_words=allocation.minimum_words,
                 maximum_words=allocation.maximum_words,
-                must_include=[heading],
+                # The heading is already rendered by the document template;
+                # requiring the same phrase in prose encourages awkward echoing.
+                must_include=[],
                 must_avoid=[
                     "Repeat already covered concepts without adding new value.",
                     *self._scope_avoidances(heading),
@@ -63,21 +68,25 @@ class ArticlePlanner:
             budget=budget,
             global_constraints=[
                 "Preserve the user-provided heading intent.",
-                "Prefer grounded, useful detail over filler.",
-                "Do not fabricate sources or statistics.",
+                "Answer the selected search intent for the stated audience; do not write for a ranking formula.",
+                "Add useful distinctions and practical detail supported by the supplied research or editorial context.",
+                "Never invent experience, expertise, sources, statistics, or claims about the publisher.",
+                "Treat the requested word count as an editorial constraint, not a Google ranking factor.",
             ],
             coverage_requirements=request.headings,
             brand_name=request.brand_name,
+            seo_intent=request.seo_intent,
+            editorial_context=request.editorial_context,
         )
 
-    def _create_budget(self, request: ArticleRequest) -> ArticleBudget:
+    def _create_budget(
+        self, request: ArticleRequest, *, include_conclusion: bool = True
+    ) -> ArticleBudget:
         units = [
             *( (f"section:{index}", "section", self.policy.section_weight, index) for index in range(len(request.headings)) ),
-            ("conclusion", "conclusion", self.policy.conclusion_weight, 1),
-            ("faq", "faq", self.policy.faq_weight, 2),
-            ("common_mistakes", "common_mistakes", self.policy.common_mistakes_weight, 3),
-            ("applications", "applications", self.policy.applications_weight, 4),
         ]
+        if include_conclusion:
+            units.append(("conclusion", "conclusion", self.policy.conclusion_weight, len(units)))
         targets = self._allocate_exactly(request.word_count, [unit[2] for unit in units])
         return ArticleBudget(
             total_words=request.word_count,
@@ -90,6 +99,14 @@ class ArticlePlanner:
                 )
                 for (unit_id, unit_type, _weight, priority), target in zip(units, targets, strict=True)
             ],
+        )
+
+    @staticmethod
+    def _is_conclusion_heading(heading: str) -> bool:
+        normalized = heading.casefold().replace("‌", " ")
+        return any(
+            marker in normalized
+            for marker in ("جمع بندی", "نتیجه گیری", "خلاصه", "conclusion", "summary")
         )
 
     @staticmethod

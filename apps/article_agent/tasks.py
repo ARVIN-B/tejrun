@@ -7,6 +7,7 @@ from celery import shared_task
 from django.conf import settings
 from django.utils import timezone
 
+from apps.article_agent.application.article_pipeline import PipelineQualityError
 from apps.article_agent.application.job_execution import ArticleJobExecutionService
 from apps.article_agent.infrastructure.ai.groq_client import (
     ProviderRateLimitError,
@@ -128,6 +129,7 @@ def generate_article_task(self, job_id: int) -> None:
             current_stage="Failed after repeated execution time limits",
             error_code="soft_time_limit_exhausted",
             error_message=detail[:500],
+            completed_at=timezone.now(),
             updated_at=timezone.now(),
         )
         raise
@@ -165,15 +167,24 @@ def generate_article_task(self, job_id: int) -> None:
                 max_retries=settings.ARTICLE_AGENT_MAX_RETRIES,
             )
         logger.exception("Article job %s failed; diagnostics=%s", job_id, _error_details(error))
+        error_code = (
+            "quality_gate_failed"
+            if isinstance(error, PipelineQualityError)
+            else "provider_error"
+            if _is_transient_provider_error(error)
+            else "generation_error"
+        )
+        failed_at = timezone.now()
         ArticleJob.objects.filter(pk=job_id, celery_task_id=task_id).update(
             status=JobStatus.FAILED,
-            current_stage="Failed",
-            error_code=(
-                "provider_error"
-                if _is_transient_provider_error(error)
-                else "generation_error"
+            current_stage=(
+                "Quality check failed"
+                if error_code == "quality_gate_failed"
+                else "Failed"
             ),
+            error_code=error_code,
             error_message=_error_details(error),
-            updated_at=timezone.now(),
+            completed_at=failed_at,
+            updated_at=failed_at,
         )
         raise

@@ -73,6 +73,65 @@ class SpecialistReviewTests(SimpleTestCase):
         self.assertEqual(len(opinions), 5)
         self.assertTrue(all(item.reason.startswith("invalid_provider_response") for item in opinions))
 
+    def test_builds_a_strict_json_schema_limited_to_the_requested_role_and_units(self):
+        response_format = SpecialistReviewCoordinator._response_format(
+            "seo", "section", ["section:0"]
+        )
+
+        self.assertEqual(response_format["type"], "json_schema")
+        self.assertTrue(response_format["json_schema"]["strict"])
+        schema = response_format["json_schema"]["schema"]
+        self.assertEqual(schema["properties"]["role"]["enum"], ["seo"])
+        self.assertEqual(
+            schema["properties"]["findings"]["items"]["properties"]["affected_units"]["items"]["enum"],
+            ["section:0"],
+        )
+
+    @override_settings(ARTICLE_AGENT_SPECIALIST_REVIEW_MAX_FINDINGS=3)
+    def test_discards_specialist_length_and_keyword_findings_owned_by_pipeline(self):
+        raw = json.dumps({
+            "role": "seo", "scope": "section", "applicable": True, "score": 2,
+            "reason": "Length and keyword coverage are checked elsewhere.",
+            "strengths": [], "required_fixes": [],
+            "findings": [
+                {"type": "length_violation", "severity": "low", "description": "Below 249 words.", "affected_units": ["section:0"], "recommendation": "Add words."},
+                {"type": "keyword_absence", "severity": "low", "description": "The heading phrase is absent.", "affected_units": ["section:0"], "recommendation": "Repeat it."},
+                {"type": "accuracy", "severity": "high", "description": "A claim has no source.", "affected_units": ["section:0"], "recommendation": "Verify or remove the claim."},
+            ],
+        })
+
+        opinion = SpecialistReviewCoordinator._parse(
+            raw, "seo", "section", ["section:0"]
+        )
+
+        self.assertEqual([item.type for item in opinion.findings], ["accuracy"])
+
+    def test_normalizes_provider_score_out_of_100_to_domain_scale(self):
+        raw = json.dumps({
+            "role": "seo", "scope": "section", "applicable": True, "score": 85,
+            "reason": "Good coverage.", "strengths": [], "required_fixes": [],
+            "findings": [],
+        })
+
+        opinion = SpecialistReviewCoordinator._parse(
+            raw, "seo", "section", ["section:0"]
+        )
+
+        self.assertEqual(opinion.score, 8.5)
+
+    def test_uses_coordinator_role_and_scope_instead_of_provider_labels(self):
+        raw = json.dumps({
+            "role": "seo", "scope": "section", "applicable": False, "score": 7,
+            "reason": "Not applicable.", "strengths": [], "required_fixes": [],
+            "findings": [],
+        })
+
+        opinion = SpecialistReviewCoordinator._parse(
+            raw, "persian_editor", "article", ["section:0"]
+        )
+
+        self.assertEqual((opinion.role, opinion.scope), ("persian_editor", "article"))
+
 
 class SpecialistMergeTests(SimpleTestCase):
     def setUp(self):

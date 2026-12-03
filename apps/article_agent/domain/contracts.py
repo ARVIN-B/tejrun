@@ -7,6 +7,7 @@ layers of the application.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -45,6 +46,15 @@ def _required_strings(values: list[str], field_name: str) -> list[str]:
     return normalized
 
 
+def _normalize_common_persian_compounds(value: str) -> str:
+    """Correct a small set of unambiguous spelling/half-space variants."""
+    value = re.sub(r"ثبنتنام", "ثبت‌نام", value)
+    value = re.sub(r"ثبت[\u200c ]*نام", "ثبت‌نام", value)
+    value = re.sub(r"هزینه[\u200c ]+ها", "هزینه‌ها", value)
+    value = re.sub(r"جمع[\u200c ]+بندی", "جمع‌بندی", value)
+    return value
+
+
 @dataclass(slots=True)
 class ArticleRequest:
     title: str
@@ -56,22 +66,42 @@ class ArticleRequest:
     tone: str = DEFAULT_TONE
     purpose: str = "inform"
     brand_name: str = ""
+    seo_intent: str = "informational"
+    editorial_context: str = ""
 
     def __post_init__(self) -> None:
+        self.language = _non_empty(self.language, "language")
         self.title = _non_empty(self.title, "title")
+        if self.language.casefold().startswith("fa"):
+            self.title = _normalize_common_persian_compounds(self.title)
         if self.word_count <= 0:
             raise ValueError("word_count must be greater than zero.")
         self.headings = _required_strings(self.headings, "headings")
+        if self.language.casefold().startswith("fa"):
+            self.headings = [
+                _normalize_common_persian_compounds(item) for item in self.headings
+            ]
+            if len({item.casefold() for item in self.headings}) != len(self.headings):
+                raise ValueError("headings must not contain duplicates after Persian normalization.")
         if not self.headings:
             raise ValueError("At least one heading is required.")
         self.keywords = _unique_strings(self.keywords)
-        self.language = _non_empty(self.language, "language")
         self.audience = _non_empty(self.audience, "audience")
         self.tone = _non_empty(self.tone, "tone")
         self.purpose = _non_empty(self.purpose, "purpose")
         self.brand_name = " ".join(self.brand_name.split())
+        self.seo_intent = _non_empty(self.seo_intent, "seo_intent")
+        self.editorial_context = self.editorial_context.strip()
         if len(self.brand_name) > 160:
             raise ValueError("brand_name must be 160 characters or fewer.")
+        if len(self.audience) > 240:
+            raise ValueError("audience must be 240 characters or fewer.")
+        if len(self.editorial_context) > 6000:
+            raise ValueError("editorial_context must be 6000 characters or fewer.")
+        if self.seo_intent not in {
+            "informational", "commercial", "transactional", "navigational"
+        }:
+            raise ValueError("seo_intent is invalid.")
 
 
 @dataclass(slots=True)
@@ -190,6 +220,7 @@ class ArticlePlan:
     seo_intent: str = "informational"
     coverage_requirements: list[str] = field(default_factory=list)
     brand_name: str = ""
+    editorial_context: str = ""
 
     def __post_init__(self) -> None:
         self.title = _non_empty(self.title, "title")
@@ -212,16 +243,16 @@ class ArticlePlan:
                 allocation.target_words, allocation.minimum_words, allocation.maximum_words,
             ):
                 raise ValueError("Section plan budgets must match article budget allocations.")
-        required_extras = {"conclusion", "faq", "common_mistakes", "applications"}
-        if {item.unit_type for item in self.budget.allocations} < required_extras:
-            raise ValueError("Budget must allocate every required article extra.")
         self.keywords = _unique_strings(self.keywords)
         self.global_constraints = _unique_strings(self.global_constraints)
         self.coverage_requirements = _unique_strings(self.coverage_requirements)
         self.seo_intent = _non_empty(self.seo_intent, "seo_intent")
         self.brand_name = " ".join(self.brand_name.split())
+        self.editorial_context = self.editorial_context.strip()
         if len(self.brand_name) > 160:
             raise ValueError("brand_name must be 160 characters or fewer.")
+        if len(self.editorial_context) > 6000:
+            raise ValueError("editorial_context must be 6000 characters or fewer.")
 
 
 @dataclass(slots=True)

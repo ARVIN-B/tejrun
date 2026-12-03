@@ -136,6 +136,7 @@ def article_plan_from_dict(value: object) -> ArticlePlan:
             seo_intent=data.get("seo_intent", "informational"),
             coverage_requirements=_string_list(data, "coverage_requirements"),
             brand_name=data.get("brand_name", ""),
+            editorial_context=data.get("editorial_context", ""),
         )
     except (TypeError, ValueError) as error:
         raise ContractValidationError(str(error)) from error
@@ -246,6 +247,7 @@ def article_plan_to_dict(plan: ArticlePlan) -> dict[str, Any]:
         "seo_intent": plan.seo_intent,
         "coverage_requirements": plan.coverage_requirements,
         "brand_name": plan.brand_name,
+        "editorial_context": plan.editorial_context,
     }
 
 

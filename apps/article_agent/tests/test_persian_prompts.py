@@ -5,7 +5,7 @@ from django.test import SimpleTestCase
 from apps.article_agent.application.context_builder import ContextBuilder
 from apps.article_agent.application.planning import ArticlePlanner
 from apps.article_agent.application.services import SectionReviewer, SectionWriter, SupplementWriter
-from apps.article_agent.domain import ArticleMemory, ArticleRequest, ResearchData, SectionDraft, StyleProfile
+from apps.article_agent.domain import ArticleAllocation, ArticleMemory, ArticleRequest, ResearchData, SectionDraft, StyleProfile
 
 
 class RecordingLlm:
@@ -34,8 +34,9 @@ class PersianPromptTests(SimpleTestCase):
         )
         prompt = llm.prompts[0]
         self.assertIn("فارسیِ روان و معیار", prompt)
-        self.assertIn("در دنیای امروز", prompt)
+        self.assertIn("در این راهنما", prompt)
         self.assertIn("داده، مثال، منبع یا تجربه نساز", prompt)
+        self.assertIn("دربارهٔ روال رایج بازار", prompt)
 
     def test_reviewer_requests_concrete_persian_quality_findings(self) -> None:
         llm = RecordingLlm("REQUIRED FIXES:\n- none")
@@ -50,9 +51,13 @@ class PersianPromptTests(SimpleTestCase):
         )
         self.assertIn("تکرار معنایی", llm.prompts[0])
         self.assertIn("نثر فنی و دقیق", llm.prompts[0])
+        self.assertIn("clearly conditional consequence", llm.prompts[0])
 
     def test_faq_prompt_requests_a_real_reader_question(self) -> None:
         llm = RecordingLlm("پرسش کوتاه")
-        allocation = self.plan.budget.allocation_for("faq")
+        allocation = ArticleAllocation(
+            unit_id="faq", unit_type="faq", target_words=100,
+            minimum_words=85, maximum_words=115, priority=1,
+        )
         asyncio.run(SupplementWriter(llm, ContextBuilder()).generate_faq(self.plan, ArticleMemory(), allocation))
         self.assertIn("پرسش واقعی خواننده", llm.prompts[0])

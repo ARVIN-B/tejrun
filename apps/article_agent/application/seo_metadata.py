@@ -28,7 +28,8 @@ class SeoMetadataService:
             "برای انتشار وب فارسی، فقط یک JSON object با کلیدهای meta_title و meta_description بده. "
             "هر دو طبیعی، دقیق، بدون HTML/Markdown و بدون keyword stuffing باشند. نام برند را فقط اگر طبیعی و مفید است بیاور. "
             f"meta_title حداکثر {settings.ARTICLE_AGENT_META_TITLE_MAX_LENGTH} نویسه و meta_description حداکثر "
-            f"{settings.ARTICLE_AGENT_META_DESCRIPTION_MAX_LENGTH} نویسه باشد. از ادعا یا واقعیت خارج از CONTEXT خودداری کن.\n\nCONTEXT:\n{context}"
+            f"{settings.ARTICLE_AGENT_META_DESCRIPTION_MAX_LENGTH} نویسه باشد؛ این‌ها سقف داخلی خروجی هستند، نه محدودیت رسمی گوگل. "
+            "هر دو را برای خوانایی و انطباق با صفحه بنویس، نه با تکرار کلیدواژه. از ادعا یا واقعیت خارج از CONTEXT خودداری کن.\n\nCONTEXT:\n{context}"
         )
         try:
             raw = await self.llm.generate(prompt, operation="seo_metadata", output_tokens=settings.ARTICLE_AGENT_METADATA_MAX_OUTPUT_TOKENS)

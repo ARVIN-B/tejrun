@@ -9,6 +9,14 @@ from dataclasses import asdict, dataclass
 from apps.article_agent.application.word_budget import WordCounter
 from apps.article_agent.domain import ReviewIssue, SectionDraft
 
+_STYLE_STOPWORDS = {
+    "a", "an", "the", "and", "or", "but", "in", "on", "at", "to", "of", "for", "from", "by",
+    "is", "are", "was", "were", "be", "with", "as", "that", "this", "these", "those",
+    "و", "یا", "اما", "که", "در", "به", "از", "با", "را", "تا", "برای", "بر", "این", "آن",
+    "یک", "هر", "همان", "نیز", "اگر", "پس", "هم", "می", "شود", "است", "هست", "بود", "باشد",
+    "ها", "های", "تر", "ترین", "چه", "چون", "اما", "تا", "خود", "آنها", "آن‌ها",
+}
+
 
 @dataclass(frozen=True, slots=True)
 class StyleMetrics:
@@ -31,19 +39,50 @@ class StyleMetrics:
 class HumanStyleAnalyzer:
     """Flags mechanical patterns for targeted editorial review, not detection evasion."""
 
-    generic_openings = ("in today's world", "in this article", "nowadays", "امروزه", "در این مقاله")
+    generic_openings = (
+        "in today's world", "in this article", "nowadays", "امروزه",
+        "در این مقاله", "در این راهنما", "در این بخش", "در ادامه",
+        "این راهنما به", "این مقاله به", "این بخش", "هدف این نیست",
+        "هدف این راهنما", "در این مطلب", "جمع‌بندی این راهنما",
+    )
     generic_transitions = ("moreover", "furthermore", "in conclusion", "علاوه بر این", "در نهایت")
     template_phrases = ("it is important to note", "needless to say", "به طور کلی", "لازم به ذکر است")
-    meta_language = ("as an ai", "language model", "prompt", "i cannot")
+    meta_language = (
+        "as an ai", "language model", "prompt", "i cannot",
+        "این مقدمه برای", "مقاله حاضر", "در بخش بعد", "در بخش‌های بعد",
+        "در ادامهٔ این مقاله", "در ادامه این مقاله", "در این بخش باید نقش",
+        "عنوان این راهنما", "عنوان این مقاله", "نقش این مقدمه", "بخش‌های بعدی",
+    )
 
     def analyze(self, text: str, keywords: list[str] | None = None) -> StyleMetrics:
         normalized = " ".join(text.casefold().split())
         words = WordCounter.count_text(text)
         sentences = [item.strip() for item in re.split(r"[.!?؟]+", text) if WordCounter.count_text(item)]
         paragraphs = [item for item in re.split(r"\n\s*\n", text) if WordCounter.count_text(item)]
-        phrase_counts = Counter(" ".join(WordCounter.normalize(text).casefold().split()[index:index + 4])
-                                for index in range(max(0, len(WordCounter.normalize(text).split()) - 3)))
-        sentence_patterns = Counter(" ".join(WordCounter.normalize(sentence).casefold().split()[:3]) for sentence in sentences)
+        normalized_tokens = re.findall(r"[^\W_]+(?:['’\-][^\W_]+)*", WordCounter.normalize(text).casefold())
+        phrase_windows = (
+            " ".join(normalized_tokens[index:index + 7])
+            for index in range(max(0, len(normalized_tokens) - 6))
+        )
+        phrase_counts = Counter(
+            phrase for phrase in phrase_windows
+            if sum(word not in _STYLE_STOPWORDS and len(word) > 2 for word in phrase.split()) >= 4
+        )
+
+        def sentence_pattern(sentence: str) -> str:
+            tokens = re.findall(
+                r"[^\W_]+(?:['’\-][^\W_]+)*",
+                WordCounter.normalize(sentence).casefold(),
+            )
+            meaningful = [
+                token for token in tokens
+                if token not in _STYLE_STOPWORDS and len(token) > 2
+            ]
+            return " ".join(meaningful[:4]) if len(meaningful) >= 3 else ""
+
+        sentence_patterns = Counter(
+            pattern for sentence in sentences if (pattern := sentence_pattern(sentence))
+        )
         sentence_lengths = [WordCounter.count_text(item) for item in sentences]
         paragraph_lengths = [WordCounter.count_text(item) for item in paragraphs]
         keyword_occurrences = sum(normalized.count(keyword.casefold()) for keyword in (keywords or []) if keyword)
@@ -116,9 +155,9 @@ class HumanStyleAnalyzer:
             if metrics.meta_language_count:
                 findings.append(ReviewIssue(
                     type="process_language", severity="high",
-                    description="The section exposes model or prompt process language.",
+                    description="The section refers to the article or its writing process instead of addressing the reader directly.",
                     affected_units=[unit_id],
-                    recommendation="Remove all model, prompt, or generation-process references from reader-facing prose.",
+                    recommendation="Replace self-referential text with direct reader guidance; remove model or prompt references if present.",
                 ))
         findings.extend(self._cross_section_repetition_findings(sections))
         return findings

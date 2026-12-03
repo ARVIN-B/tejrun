@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, patch
 
 import os
 
+from django.conf import settings
 from django.test import SimpleTestCase, override_settings
 
 from apps.article_agent.infrastructure.ai.groq_client import (
@@ -110,6 +111,45 @@ class GroqClientConfigurationTests(SimpleTestCase):
         limiter_factory.assert_called_once()
 
     @override_settings(
+        ARTICLE_AGENT_OPENROUTER_ENABLED=True,
+        ARTICLE_AGENT_OPENROUTER_API_KEY="test-openrouter-key",
+        ARTICLE_AGENT_LLM_BASE_URL="https://openrouter.example/api/v1",
+        ARTICLE_AGENT_PRIMARY_MODEL="anthropic/claude-haiku-5.5",
+    )
+    @patch.dict(
+        os.environ,
+        {"OPENROUTER_NO_LIMIT_LLM_API_KEY": "test-openrouter-key"},
+    )
+    @patch("apps.article_agent.infrastructure.ai.groq_client.RedisGroqLimiter.from_url")
+    @patch(
+        "apps.article_agent.infrastructure.ai.groq_client.OpenAIChatCompletionClient"
+    )
+    def test_primary_client_uses_app_scoped_openrouter_configuration(
+        self, model_client, _limiter_factory
+    ) -> None:
+        client = GroqClient()
+        client._client_for(client.route.primary)
+
+        kwargs = model_client.call_args.kwargs
+        self.assertEqual(kwargs["model"], "anthropic/claude-haiku-5.5")
+        self.assertEqual(kwargs["api_key"], "test-openrouter-key")
+        self.assertEqual(kwargs["base_url"], "https://openrouter.example/api/v1")
+
+    @override_settings(
+        ARTICLE_AGENT_API_KEY_SLOTS=5,
+        ARTICLE_AGENT_OPENROUTER_ENABLED=True,
+    )
+    @patch.dict(
+        os.environ,
+        {
+            "OPENROUTER_NO_LIMIT_LLM_API_KEY": "test-openrouter-key",
+            "LLM_API_KEY_2": "do-not-send-groq-key-to-openrouter",
+        },
+    )
+    def test_openrouter_rotation_uses_only_openrouter_credential_slots(self) -> None:
+        self.assertEqual(GroqClient._configured_credential_slots(), (1,))
+
+    @override_settings(
         ARTICLE_AGENT_PRIMARY_MODEL="primary",
         ARTICLE_AGENT_FALLBACK_MODELS=("fallback",),
         ARTICLE_AGENT_REVIEW_MODEL="fallback",
@@ -121,6 +161,9 @@ class GroqClientConfigurationTests(SimpleTestCase):
         )
         self.assertEqual(
             client.route.candidates("section_review"), ("fallback", "primary")
+        )
+        self.assertEqual(
+            client.route.candidates("specialist_review"), ("fallback", "primary")
         )
 
     def test_invalid_model_quota_configuration_is_rejected(self) -> None:
@@ -136,11 +179,97 @@ class GroqClientGenerationTests(SimpleTestCase):
         client._model_clients = clients
         return client
 
+    @override_settings(
+        ARTICLE_AGENT_OPENROUTER_ENABLED=True,
+        ARTICLE_AGENT_PRIMARY_MODEL="anthropic/claude-haiku-5.5",
+    )
+    def test_openrouter_generation_disables_adaptive_reasoning_for_prose_budget(self) -> None:
+        limiter = FakeLimiter()
+        model = FakeModelClient(response())
+        client = self.make_client(
+            limiter=limiter,
+            clients={"anthropic/claude-haiku-5.5": model},
+        )
+
+        self.assertEqual(
+            asyncio.run(client.generate("متن کوتاه", output_tokens=256)), "ok"
+        )
+        self.assertEqual(
+            model.calls[0]["extra_create_args"],
+            {"max_tokens": 256, "reasoning_effort": "none"},
+        )
+
+    @override_settings(
+        ARTICLE_AGENT_OPENROUTER_ENABLED=True,
+        ARTICLE_AGENT_PRIMARY_MODEL="anthropic/claude-haiku-5.5",
+        ARTICLE_AGENT_REVIEW_MODEL="openai/gpt-oss-120b",
+    )
+    def test_openrouter_specialist_review_requests_structured_json(self) -> None:
+        limiter = FakeLimiter()
+        model = FakeModelClient(response("{}"))
+        client = self.make_client(
+            limiter=limiter,
+            clients={"openai/gpt-oss-120b": model},
+        )
+
+        self.assertEqual(
+            asyncio.run(
+                client.generate("review prompt", operation="specialist_review", output_tokens=350)
+            ),
+            "{}",
+        )
+        self.assertEqual(
+            model.calls[0]["extra_create_args"],
+            {
+                "max_tokens": 350,
+                "reasoning_effort": "low",
+                "response_format": {"type": "json_object"},
+            },
+        )
+
+    @override_settings(
+        ARTICLE_AGENT_OPENROUTER_ENABLED=True,
+        ARTICLE_AGENT_PRIMARY_MODEL="anthropic/claude-haiku-5.5",
+        ARTICLE_AGENT_REVIEW_MODEL="openai/gpt-oss-120b",
+    )
+    def test_openrouter_requires_a_provider_that_supports_the_json_schema(self) -> None:
+        limiter = FakeLimiter()
+        model = FakeModelClient(response("{}"))
+        client = self.make_client(
+            limiter=limiter,
+            clients={"openai/gpt-oss-120b": model},
+        )
+        schema = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "review",
+                "strict": True,
+                "schema": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
+            },
+        }
+
+        asyncio.run(
+            client.generate(
+                "review prompt",
+                operation="specialist_review",
+                output_tokens=350,
+                response_format=schema,
+            )
+        )
+
+        self.assertEqual(
+            model.calls[0]["extra_create_args"]["response_format"], schema
+        )
+        self.assertEqual(
+            model.calls[0]["extra_create_args"]["extra_body"]["provider"],
+            {"require_parameters": True},
+        )
+
     def test_small_actual_response_settles_large_operation_reservation(self) -> None:
         limiter = FakeLimiter()
         model = FakeModelClient(response(prompt_tokens=12, completion_tokens=8))
         client = self.make_client(
-            limiter=limiter, clients={os.getenv("LLM_MODEL"): model}
+            limiter=limiter, clients={settings.ARTICLE_AGENT_PRIMARY_MODEL: model}
         )
         result = asyncio.run(
             client.generate("a prompt", operation="section_write", output_tokens=2000)
@@ -158,7 +287,7 @@ class GroqClientGenerationTests(SimpleTestCase):
         )
         model = FakeModelClient(response())
         client = self.make_client(
-            limiter=limiter, clients={os.getenv("LLM_MODEL"): model}
+            limiter=limiter, clients={settings.ARTICLE_AGENT_PRIMARY_MODEL: model}
         )
         # 400 UTF-8 bytes conservatively estimate to 200 input tokens, so a
         # 900-token completion must be reduced to 800 before reservation.
@@ -178,18 +307,25 @@ class GroqClientGenerationTests(SimpleTestCase):
         self.assertEqual(asyncio.run(client.generate("prompt")), "ok")
         self.assertEqual([item.model for item in limiter.reservations], ["fallback"])
 
+    @override_settings(
+        ARTICLE_AGENT_FALLBACK_MODELS=(),
+        ARTICLE_AGENT_REVIEW_MODEL="",
+    )
     def test_provider_429_is_distinct_from_local_rate_limit(self) -> None:
         limiter = FakeLimiter()
         model = FakeModelClient(error=Http429("quota"))
         client = self.make_client(
-            limiter=limiter, clients={os.getenv("LLM_MODEL"): model}
+            limiter=limiter, clients={settings.ARTICLE_AGENT_PRIMARY_MODEL: model}
         )
         with self.assertRaises(ProviderRateLimitError) as raised:
             asyncio.run(client.generate("prompt"))
         self.assertEqual(raised.exception.retry_after, 7)
         self.assertEqual(len(limiter.released), 1)
 
-    @override_settings(ARTICLE_AGENT_API_KEY_SLOTS=5)
+    @override_settings(
+        ARTICLE_AGENT_API_KEY_SLOTS=5,
+        ARTICLE_AGENT_OPENROUTER_ENABLED=False,
+    )
     @patch.dict(
         os.environ,
         {
@@ -206,7 +342,7 @@ class GroqClientGenerationTests(SimpleTestCase):
         third = FakeModelClient(error=Http429("tokens per day exhausted"))
         fourth = FakeModelClient(error=Http429("tokens per day exhausted"))
         fifth = FakeModelClient(response("from fifth credential"))
-        model = os.getenv("LLM_MODEL")
+        model = settings.ARTICLE_AGENT_PRIMARY_MODEL
         client = self.make_client(
             limiter=limiter,
             clients={
@@ -233,30 +369,54 @@ class GroqClientGenerationTests(SimpleTestCase):
         limiter = FakeLimiter()
         model = SequencedModelClient([response("  "), response("recovered prose")])
         client = self.make_client(
-            limiter=limiter, clients={os.getenv("LLM_MODEL"): model}
+            limiter=limiter, clients={settings.ARTICLE_AGENT_PRIMARY_MODEL: model}
         )
 
         self.assertEqual(asyncio.run(client.generate("prompt")), "recovered prose")
         self.assertEqual(len(model.calls), 2)
         self.assertEqual(len(limiter.settled), 2)
 
-    @override_settings(ARTICLE_AGENT_EMPTY_RESPONSE_RETRIES=1)
+    @override_settings(
+        ARTICLE_AGENT_EMPTY_RESPONSE_RETRIES=1,
+        ARTICLE_AGENT_FALLBACK_ON_TRANSIENT_FAILURES=False,
+    )
     def test_repeated_empty_response_is_a_transient_provider_error(self) -> None:
         limiter = FakeLimiter()
         model = SequencedModelClient([response(""), response("\t")])
         client = self.make_client(
-            limiter=limiter, clients={os.getenv("LLM_MODEL"): model}
+            limiter=limiter, clients={settings.ARTICLE_AGENT_PRIMARY_MODEL: model}
         )
 
         with self.assertRaises(ProviderEmptyResponseError):
             asyncio.run(client.generate("prompt"))
         self.assertEqual(len(model.calls), 2)
 
+    @override_settings(
+        ARTICLE_AGENT_PRIMARY_MODEL="primary",
+        ARTICLE_AGENT_FALLBACK_MODELS=("fallback",),
+        ARTICLE_AGENT_REVIEW_MODEL="",
+        ARTICLE_AGENT_EMPTY_RESPONSE_RETRIES=0,
+        ARTICLE_AGENT_FALLBACK_ON_TRANSIENT_FAILURES=True,
+    )
+    def test_empty_primary_response_uses_configured_fallback_model(self) -> None:
+        limiter = FakeLimiter()
+        primary = FakeModelClient(response(""))
+        fallback = FakeModelClient(response("fallback prose"))
+        client = self.make_client(
+            limiter=limiter,
+            clients={"primary": primary, "fallback": fallback},
+        )
+
+        self.assertEqual(asyncio.run(client.generate("prompt")), "fallback prose")
+        self.assertEqual(len(primary.calls), 1)
+        self.assertEqual(len(fallback.calls), 1)
+
+    @override_settings(ARTICLE_AGENT_FALLBACK_ON_TRANSIENT_FAILURES=False)
     def test_timeout_is_normalized_and_releases_the_active_slot(self) -> None:
         limiter = FakeLimiter()
         model = FakeModelClient(error=TimeoutError("provider timed out"))
         client = self.make_client(
-            limiter=limiter, clients={os.getenv("LLM_MODEL"): model}
+            limiter=limiter, clients={settings.ARTICLE_AGENT_PRIMARY_MODEL: model}
         )
         from apps.article_agent.infrastructure.ai.groq_client import (
             ProviderTransientError,
@@ -274,7 +434,7 @@ class GroqClientGenerationTests(SimpleTestCase):
         limiter = FakeLimiter()
         model = FakeModelClient(response())
         client = self.make_client(
-            limiter=limiter, clients={os.getenv("LLM_MODEL"): model}
+            limiter=limiter, clients={settings.ARTICLE_AGENT_PRIMARY_MODEL: model}
         )
         with self.assertRaises(ProviderContextLimitError) as raised:
             asyncio.run(client.generate("x" * 4_000, output_tokens=512))
@@ -282,11 +442,12 @@ class GroqClientGenerationTests(SimpleTestCase):
         self.assertFalse(model.calls)
         self.assertFalse(limiter.reservations)
 
+    @override_settings(ARTICLE_AGENT_FALLBACK_ON_TRANSIENT_FAILURES=False)
     def test_provider_5xx_is_normalized_and_releases_the_active_slot(self) -> None:
         limiter = FakeLimiter()
         model = FakeModelClient(error=Http503("temporary capacity"))
         client = self.make_client(
-            limiter=limiter, clients={os.getenv("LLM_MODEL"): model}
+            limiter=limiter, clients={settings.ARTICLE_AGENT_PRIMARY_MODEL: model}
         )
         from apps.article_agent.infrastructure.ai.groq_client import (
             ProviderTransientError,
@@ -322,7 +483,7 @@ class GroqClientGenerationTests(SimpleTestCase):
 
         client = self.make_client(
             limiter=limiter,
-            clients={os.getenv("LLM_MODEL"): CancellingClient()},
+            clients={settings.ARTICLE_AGENT_PRIMARY_MODEL: CancellingClient()},
         )
         with self.assertRaises(asyncio.CancelledError):
             asyncio.run(client.generate("prompt"))

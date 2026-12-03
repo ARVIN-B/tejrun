@@ -7,7 +7,7 @@ from celery.exceptions import Retry
 from django.contrib.auth import get_user_model
 from django.test import TransactionTestCase, override_settings
 
-from apps.article_agent.application.article_pipeline import PipelineResult
+from apps.article_agent.application.article_pipeline import PipelineQualityError, PipelineResult
 from apps.article_agent.application.job_execution import ArticleJobExecutionService
 from apps.article_agent.domain import QualityReport
 from apps.article_agent.models import Article, ArticleJob, JobStatus
@@ -114,6 +114,31 @@ class ExecutionPathTests(TransactionTestCase):
         self.assertEqual(self.job.status, JobStatus.FAILED)
         self.assertEqual(self.job.error_code, "soft_time_limit_exhausted")
         self.assertIn("86400 seconds", self.job.error_message)
+        self.assertIsNotNone(self.job.completed_at)
+
+    @patch(
+        "apps.article_agent.tasks.ArticleJobExecutionService.execute",
+        side_effect=PipelineQualityError(
+            "article_quality_gate_failed:section_reviews_passed"
+        ),
+    )
+    def test_quality_gate_failure_is_terminal_and_classified_for_the_dashboard(self, execute) -> None:
+        self.job.celery_task_id = "quality-failed-task"
+        self.job.save(update_fields=["celery_task_id"])
+
+        generate_article_task.apply(
+            args=(self.job.pk,), task_id="quality-failed-task"
+        )
+
+        execute.assert_called_once_with(self.job.pk, task_id="quality-failed-task")
+        self.job.refresh_from_db()
+        self.assertEqual(self.job.status, JobStatus.FAILED)
+        self.assertEqual(self.job.error_code, "quality_gate_failed")
+        self.assertEqual(
+            self.job.error_message,
+            "PipelineQualityError: article_quality_gate_failed:section_reviews_passed",
+        )
+        self.assertIsNotNone(self.job.completed_at)
 
     @patch("apps.article_agent.application.job_execution.GroqClient")
     @patch("apps.article_agent.application.job_execution.ArticlePipeline")

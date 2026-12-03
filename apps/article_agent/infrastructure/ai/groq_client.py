@@ -20,7 +20,7 @@ from apps.article_agent.infrastructure.rate_limit import (
     RedisGroqLimiter,
 )
 
-from autogen_core import CancellationToken
+from autogen_core import CancellationToken, EVENT_LOGGER_NAME
 from autogen_core.models import UserMessage
 from autogen_ext.models.openai import OpenAIChatCompletionClient
 
@@ -82,7 +82,9 @@ class ModelRoute:
     def candidates(self, operation: str) -> tuple[str, ...]:
         initial = (
             self.review_model
-            if operation in {"section_review", "article_review", "format"}
+            if operation in {
+                "section_review", "article_review", "specialist_review", "format"
+            }
             and self.review_model
             else self.primary
         )
@@ -122,6 +124,9 @@ class GroqClient:
     """One job-scoped client; all created model/Redis clients close together."""
 
     def __init__(self) -> None:
+        # AutoGen's event logger serializes full prompts and completions at INFO.
+        # Keep operational logs useful without persisting user/article content.
+        logging.getLogger(EVENT_LOGGER_NAME).setLevel(logging.WARNING)
         self.route = self._route_from_settings()
         self.model_limits = self._model_limits_from_settings()
         account = QuotaLimit(
@@ -204,7 +209,7 @@ class GroqClient:
             self._model_clients[key] = OpenAIChatCompletionClient(
                 model=model,
                 api_key=api_key,
-                base_url=os.getenv("LLM_BASE_URL"),
+                base_url=settings.ARTICLE_AGENT_LLM_BASE_URL,
                 model_info={
                     "vision": False,
                     "function_calling": False,
@@ -218,6 +223,12 @@ class GroqClient:
 
     @staticmethod
     def _credential_environment_key(slot: int) -> str:
+        if settings.ARTICLE_AGENT_OPENROUTER_ENABLED:
+            return (
+                "OPENROUTER_NO_LIMIT_LLM_API_KEY"
+                if slot == 1
+                else f"OPENROUTER_NO_LIMIT_LLM_API_KEY_{slot}"
+            )
         return "LLM_API_KEY" if slot == 1 else f"LLM_API_KEY_{slot}"
 
     @classmethod
@@ -366,6 +377,7 @@ class GroqClient:
         *,
         operation: str = "writing",
         output_tokens: int | None = None,
+        response_format: dict[str, Any] | None = None,
         _credential_slot: int = 1,
         _attempted_credential_slots: frozenset[int] = frozenset(),
     ) -> str:
@@ -424,16 +436,34 @@ class GroqClient:
                     )
                     
                     
+                    create_args = {"max_tokens": output_tokens}
+                    if settings.ARTICLE_AGENT_OPENROUTER_ENABLED:
+                        # Haiku 5.5 spends adaptive thinking tokens from the
+                        # same completion budget. Disable that for prose calls;
+                        # keep the OpenAI gpt-oss fallback on a supported low
+                        # reasoning level.
+                        create_args["reasoning_effort"] = (
+                            "none" if model.startswith("anthropic/") else "low"
+                        )
+                    else:
+                        create_args["reasoning_effort"] = "low"
+                    if response_format is not None:
+                        create_args["response_format"] = response_format
+                        if settings.ARTICLE_AGENT_OPENROUTER_ENABLED:
+                            # Do not silently route JSON Schema requests to an
+                            # endpoint that only accepts JSON mode or free text.
+                            create_args["extra_body"] = {
+                                "provider": {"require_parameters": True}
+                            }
+                    elif settings.ARTICLE_AGENT_OPENROUTER_ENABLED and operation == "specialist_review":
+                        create_args["response_format"] = {"type": "json_object"}
+
                     result = await asyncio.wait_for(
                         self._client_for(
                             model, credential_slot=_credential_slot
                         ).create(
                             messages=[UserMessage(content=prompt, source="user")],
-                            # extra_create_args={"max_tokens": output_tokens},
-                            extra_create_args={
-                                "max_tokens": output_tokens,
-                                "reasoning_effort": "low",  # ← این خط را اضافه کن
-                            },
+                            extra_create_args=create_args,
                             cancellation_token=CancellationToken(),
                         ),
                         timeout=settings.ARTICLE_AGENT_LLM_TIMEOUT_SECONDS,
@@ -515,6 +545,7 @@ class GroqClient:
                             prompt,
                             operation=operation,
                             output_tokens=output_tokens,
+                            response_format=response_format,
                             _credential_slot=next_slot,
                             _attempted_credential_slots=attempted_slots,
                         )

@@ -37,6 +37,67 @@ class ContentSafetyValidatorTests(SimpleTestCase):
         self.assertEqual(safe, text)
         self.assertEqual(findings, [])
 
+    def test_participating_in_a_tender_is_not_misread_as_a_company_name(self) -> None:
+        text = (
+            "پیمانکار پیش‌تر در مناقصه شرکت کرده و سپس شرایط شرکت و مدارک ثبت‌نام را بررسی می‌کند."
+        )
+
+        safe, findings = self.validator.sanitize_text(
+            self.plan, text, ResearchData(), unit_id="section:0"
+        )
+
+        self.assertEqual(safe, text)
+        self.assertEqual(findings, [])
+
+    def test_generic_company_roles_are_not_misread_as_unverified_brands(self) -> None:
+        text = (
+            "شرکت مجری و پیمانکار باید شرایط را با متن فراخوان بسنجد. "
+            "شرکت دارای سابقه و گروه خاصی از پیشنهاددهندگان نیز باید سند را بخوانند. "
+            "سرمایه‌گذار و متقاضی پیش از تصمیم، هزینه‌های خود را بررسی می‌کنند."
+        )
+
+        findings = self.validator.inspect_text(
+            self.plan, text, ResearchData(), unit_id="section:0"
+        )
+
+        self.assertEqual(findings, [])
+
+    def test_self_referential_article_text_is_removed_without_replacement_boilerplate(self) -> None:
+        text = (
+            "در این بخش باید نقش «مقدمه» را روشن کنم.\n\n"
+            "مناقصه زمانی ارزش بررسی دارد که موضوع و شرایط آن با توان شرکت بخواند."
+        )
+
+        safe, findings = self.validator.sanitize_text(
+            self.plan, text, ResearchData(), unit_id="section:0"
+        )
+
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0].type, "editorial_meta_language")
+        self.assertEqual(
+            safe,
+            "مناقصه زمانی ارزش بررسی دارد که موضوع و شرایط آن با توان شرکت بخواند.",
+        )
+
+    def test_sanitization_removes_only_the_unsupported_sentence_and_keeps_paragraphs(self) -> None:
+        text = (
+            "پیش از تصمیم، متن رسمی پروژه را بخوانید.\n\n"
+            "شرکت تجران اعلام کرده مهلت ثبت نام 7 روز است.\n\n"
+            "عدد و شرط را از همان فراخوان بررسی کنید."
+        )
+
+        safe, findings = self.validator.sanitize_text(
+            self.plan, text, ResearchData(), unit_id="section:0"
+        )
+
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(
+            safe,
+            "پیش از تصمیم، متن رسمی پروژه را بخوانید.\n\n"
+            "عدد و شرط را از همان فراخوان بررسی کنید.",
+        )
+        self.assertEqual(safe.count("شرایط، مهلت‌ها و الزامات اجرایی"), 0)
+
     def test_conflicting_unverified_quantities_are_not_left_in_separate_sections(self) -> None:
         sections = [
             SectionDraft(0, "الف", "ارائه صورت مالی دو سال اخیر لازم است."),

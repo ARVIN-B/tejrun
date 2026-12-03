@@ -18,7 +18,7 @@ class ReviewRecoveryTests(SimpleTestCase):
                 return "not json" if "Review this one section" in prompt else "word " * 100
 
         class Reviser:
-            async def revise(self, _plan, section, _draft, _review, _memory, _style):
+            async def revise(self, _plan, section, _draft, _review, _memory, _style, _research=None):
                 from apps.article_agent.domain import SectionDraft
                 return SectionDraft(section.index, section.heading, "fixed " * 100)
 

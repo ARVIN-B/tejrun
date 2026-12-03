@@ -42,9 +42,13 @@ class ArticleJobExecutionService:
             return
         job = await sync_to_async(ArticleJob.objects.select_related("article").get)(pk=job_id)
         article = job.article
+        request_payload = job.request_payload if isinstance(job.request_payload, dict) else {}
         request = ArticleRequest(
             title=article.title, word_count=article.word_count, headings=article.headings,
             keywords=article.keywords, language=article.language, brand_name=article.brand_name,
+            audience=request_payload.get("audience", "general readers"),
+            seo_intent=request_payload.get("seo_intent", "informational"),
+            editorial_context=request_payload.get("editorial_context", ""),
         )
         memory = ArticleMemory(**{
             key: value for key, value in job.memory_payload.items()
@@ -105,7 +109,8 @@ class ArticleJobExecutionService:
                     return False
                 if job.status == JobStatus.CANCEL_REQUESTED:
                     job.status, job.current_stage = JobStatus.CANCELLED, "Cancelled"
-                    job.save(update_fields=["status", "current_stage", "updated_at"])
+                    job.completed_at = timezone.now()
+                    job.save(update_fields=["status", "current_stage", "completed_at", "updated_at"])
                     return False
                 if job.status != JobStatus.QUEUED:
                     return False
@@ -173,7 +178,8 @@ class ArticleJobExecutionService:
     @staticmethod
     async def _mark_cancelled(job_id: int, execution_version: int) -> None:
         await sync_to_async(ArticleJob.objects.filter(pk=job_id, execution_version=execution_version).update)(
-            status=JobStatus.CANCELLED, current_stage="Cancelled", updated_at=timezone.now()
+            status=JobStatus.CANCELLED, current_stage="Cancelled",
+            completed_at=timezone.now(), updated_at=timezone.now()
         )
 
     @staticmethod

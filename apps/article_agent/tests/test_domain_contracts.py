@@ -50,6 +50,20 @@ class DomainContractTests(unittest.TestCase):
         self.assertEqual(request.headings, ["Introduction", "Architecture", "Deployment"])
         self.assertEqual(request.keywords, ["Django", "PostgreSQL"])
 
+    def test_persian_request_normalizes_common_typo_and_half_space_variants(self) -> None:
+        request = ArticleRequest(
+            title="شرایط ثبت نام",
+            word_count=1_000,
+            headings=["شرایط ثبنتنام", "هزینه ها", "جمع بندی"],
+            language="fa",
+        )
+
+        self.assertEqual(request.title, "شرایط ثبت‌نام")
+        self.assertEqual(
+            request.headings,
+            ["شرایط ثبت‌نام", "هزینه‌ها", "جمع‌بندی"],
+        )
+
     def test_article_request_rejects_missing_heading(self) -> None:
         with self.assertRaisesRegex(ValueError, "At least one heading"):
             ArticleRequest(title="Topic", word_count=500, headings=[])
@@ -57,6 +71,38 @@ class DomainContractTests(unittest.TestCase):
     def test_article_request_rejects_duplicate_headings_without_changing_order(self) -> None:
         with self.assertRaisesRegex(ValueError, "headings must not contain duplicates"):
             ArticleRequest(title="Topic", word_count=500, headings=["Intro", "intro"])
+
+    def test_article_request_keeps_editorial_context_and_search_intent(self) -> None:
+        request = ArticleRequest(
+            title="Topic",
+            word_count=500,
+            headings=["Introduction"],
+            audience="Solar project buyers",
+            seo_intent="commercial",
+            editorial_context="Use the supplied project data only.",
+        )
+
+        plan = ArticlePlanner().create_plan(request)
+        self.assertEqual(plan.audience, "Solar project buyers")
+        self.assertEqual(plan.seo_intent, "commercial")
+        self.assertEqual(plan.editorial_context, "Use the supplied project data only.")
+        self.assertEqual(plan.sections[0].must_include, [])
+        self.assertEqual(
+            {allocation.unit_id for allocation in plan.budget.allocations},
+            {"section:0", "conclusion"},
+        )
+
+    def test_article_planner_does_not_duplicate_a_user_supplied_conclusion_heading(self) -> None:
+        plan = ArticlePlanner().create_plan(
+            ArticleRequest(
+                "Topic", 500, ["Introduction", "جمع‌بندی"], language="fa"
+            )
+        )
+
+        self.assertEqual(
+            [allocation.unit_id for allocation in plan.budget.allocations],
+            ["section:0", "section:1"],
+        )
 
     def test_article_plan_requires_sequential_section_indexes(self) -> None:
         section = SectionPlan(
@@ -251,7 +297,7 @@ class DomainContractTests(unittest.TestCase):
         self.assertEqual(sum(item.target_words for item in plan.budget.allocations), request.word_count)
         self.assertEqual(
             {item.unit_type for item in plan.budget.allocations},
-            {"section", "conclusion", "faq", "common_mistakes", "applications"},
+            {"section"},
         )
         self.assertTrue(all(item.minimum_words <= item.target_words <= item.maximum_words for item in plan.budget.allocations))
         self.assertEqual(sum(section.target_words for section in plan.sections), sum(

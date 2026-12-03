@@ -12,7 +12,7 @@ from apps.article_agent.application.services import (
     SectionReviewer, SectionWriter, SupplementWriter,
 )
 from apps.article_agent.domain import ArticleMemory, ArticleRequest
-from apps.article_agent.domain import ArticleReview, ReviewResult, SectionDraft
+from apps.article_agent.domain import ArticleReview, ReviewResult, SectionDraft, StyleProfile
 
 
 class FakeLlm:
@@ -22,11 +22,13 @@ class FakeLlm:
 
     async def generate(self, prompt: str, **_kwargs) -> str:
         self.prompts.append(prompt)
-        if "reviewing one article section" in prompt:
+        if _kwargs.get("response_format", {}).get("json_schema", {}).get("name") == "article_review":
+            return '{"score":8,"findings":[]}'
+        if "Review this section for heading coverage" in prompt:
             self.review_calls += 1
             if self.review_calls == 1:
-                return '{"passed":false,"score":5,"issues":[{"type":"coverage","severity":"medium","description":"Add detail"}],"strengths":[],"required_fixes":["Add detail"]}'
-            return '{"passed":true,"score":9,"issues":[],"strengths":["clear"],"required_fixes":[]}'
+                return "REQUIRED FIXES:\n- Add detail"
+            return "REQUIRED FIXES:\n- none"
         if "Revise only this section" in prompt:
             return ("REVISED_SECTION_CONTENT bounded memory " * 45)
         if "Repair this article unit" in prompt and '"kind":"faq"' in prompt:
@@ -38,8 +40,6 @@ class FakeLlm:
             return "practical " * 125
         if "Repair the entire section's length" in prompt or "Repair this article unit" in prompt:
             return "repaired budget compliant section content " * 55
-        if "article-level editorial review" in prompt:
-            return "REQUIRED FIXES:\n- none"
         if "Write a concise conclusion" in prompt:
             return "concise conclusion"
         if "EXACTLY four useful FAQ" in prompt:
@@ -83,7 +83,7 @@ class ArticlePipelineIntegrationTests(SimpleTestCase):
             request = ArticleRequest(
                 title="Bounded article", word_count=1200,
                 headings=["First required heading", "Second required heading"],
-                keywords=["bounded", "memory"], language="en",
+                keywords=[], language="en",
             )
             result = await pipeline.run(request, ArticleMemory())
             return result, llm, renderer, stages, plans, persisted, memories, request, builder
@@ -98,7 +98,7 @@ class ArticlePipelineIntegrationTests(SimpleTestCase):
             request.headings,
         )
         self.assertEqual([section["heading"] for section in renderer.articles[0]["sections"]], request.headings)
-        self.assertEqual(len(renderer.articles[0]["FAQ"]), 4)
+        self.assertEqual(renderer.articles[0]["FAQ"], [])
         self.assertTrue(all(item["status"] == "accepted" for item in result.quality_report.unit_accounting.values()))
         self.assertEqual(len(memories), 3)
         self.assertIn("researching", [stage[0] for stage in stages])
@@ -117,15 +117,19 @@ class ArticlePipelineIntegrationTests(SimpleTestCase):
         class Writer:
             calls = 0
             async def write_content(self, _plan, section, *_args):
-                self.calls += 1; return "section " * section.target_words
-            async def repair(self, _plan, _section, content, _allocation, _style): return content
+                self.calls += 1
+                return " ".join(
+                    f"section{self.calls}word{index}"
+                    for index in range(section.target_words)
+                )
+            async def repair(self, _plan, _section, content, _allocation, _style, _research=None): return content
         class Reviewer:
             async def review(self, *_args): return ReviewResult(True, 9)
         class Reviser:
             async def revise(self, *_args): raise AssertionError("revision should not be needed")
         class Supplements:
             calls = 0
-            async def generate(self, plan, _memory, kind):
+            async def generate(self, plan, _memory, kind, _research=None):
                 self.calls += 1
                 if kind == "faq": return "\n".join(f"Question: Q{index}?\nAnswer: " + "answer " * 30 for index in range(4))
                 return "extra " * plan.budget.allocation_for(kind).target_words
@@ -135,7 +139,7 @@ class ArticlePipelineIntegrationTests(SimpleTestCase):
                     {"question": f"Q{index}?", "answer": "answer " * max(1, allocation.target_words // 8)}
                     for index in range(4)
                 ]
-            async def repair(self, _plan, _memory, _kind, content, _allocation): return content
+            async def repair(self, _plan, _memory, _kind, content, _allocation, _research=None): return content
         class ArticleReviewerStub:
             async def review(self, *_args): return ArticleReview(True, 9)
         class Editor:
@@ -169,9 +173,55 @@ class ArticlePipelineIntegrationTests(SimpleTestCase):
 
         writer_calls, supplement_calls, renderer_calls, result = asyncio.run(run())
         self.assertEqual(writer_calls, 1)
-        self.assertEqual(supplement_calls, 7)
+        self.assertEqual(supplement_calls, 1)
         self.assertEqual(renderer_calls, 2)
         self.assertEqual(result.document, b"docx")
+
+    def test_specialists_review_the_accepted_draft_once_after_general_revision(self) -> None:
+        class Reviewer:
+            calls = 0
+            async def review(self, *_args):
+                self.calls += 1
+                if self.calls == 1:
+                    return ReviewResult(False, 5, required_fixes=["Clarify the decision point."])
+                return ReviewResult(True, 9)
+
+        class Reviser:
+            async def revise(self, _plan, _section, draft, *_args):
+                return SectionDraft(draft.section_index, draft.heading, draft.content, revision_number=1)
+
+        class Specialists:
+            calls = 0
+            async def review_section(self, *_args):
+                self.calls += 1
+                return []
+
+        async def run():
+            llm, builder = FakeLlm(), ContextBuilder()
+            reviewer, specialists = Reviewer(), Specialists()
+            async def noop(*_args): return None
+            pipeline = ArticlePipeline(
+                planner=ArticlePlanner(), researcher=GroundingResearcher(),
+                writer=SectionWriter(llm, builder), reviewer=reviewer,
+                reviser=Reviser(), memory_updater=MemoryUpdater(),
+                article_reviewer=ArticleReviewer(llm, builder), final_editor=FinalEditor(llm, builder),
+                supplement_writer=SupplementWriter(llm, builder), specialist_reviewer=specialists,
+                quality_gate=QualityGate(1.0), renderer=FakeRenderer(), context_builder=builder,
+                update_stage=noop, persist_plan=noop, persist_section=noop,
+                persist_memory=noop, persist_checkpoint=noop, cancelled=false,
+            )
+            request = ArticleRequest("Topic", 500, ["One"], language="en")
+            plan = ArticlePlanner().create_plan(request)
+            draft = SectionDraft(0, "One", "A direct answer for the reader." * 8)
+            return await pipeline._review_with_revisions(
+                plan, plan.sections[0], draft, ArticleMemory(),
+                StyleProfile(language="en"), 20,
+            ), reviewer, specialists
+
+        (_draft, review), reviewer, specialists = asyncio.run(run())
+        self.assertTrue(review.passed)
+        self.assertEqual(reviewer.calls, 2)
+        self.assertEqual(specialists.calls, 1)
 
 
 async def record(target, value):

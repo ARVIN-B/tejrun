@@ -30,6 +30,11 @@ _OPERATIONAL_REQUIREMENT = re.compile(
     r"باید\s+(?:ظرف|تا\s+پایان)|ضمانت[‌ ]نامه|ودیعه)",
     re.IGNORECASE,
 )
+_SELF_REFERENTIAL_SENTENCE = re.compile(
+    r"^\s*(?:در این بخش باید نقش|این مقدمه برای|عنوان این (?:راهنما|مقاله)|"
+    r"نقش این مقدمه|پس نقش این مقدمه|بخش‌های بعدی|در بخش‌های بعدی|در ادامه(?:ٔ| )این مقاله)\b",
+    re.IGNORECASE,
+)
 _CLAIM_PARTS = re.compile(
     rf"(?P<prefix>.{{0,72}}?)(?P<value>{_NUMBER})\s+(?P<unit>{_SENSITIVE_UNIT})(?P<suffix>.{{0,72}})",
     re.IGNORECASE,
@@ -37,6 +42,21 @@ _CLAIM_PARTS = re.compile(
 _ENTITY_STOPWORDS = {
     "در", "این", "آن", "یک", "های", "ها", "برای", "کننده", "مناقصه",
     "ثبت", "نام", "مسئول", "مربوط", "باید", "است", "های", "عمومی",
+    "و", "یا", "از", "به", "با", "را", "که", "تا", "هر", "همان", "نیز",
+    "شرایط", "مدارک", "مورد", "پروژه", "فراخوان", "آگهی",
+    "شما", "خود", "مجری", "مجریان", "پیمانکار", "پیمانکاران",
+    "متقاضی", "متقاضیان", "سرمایه‌گذار", "سرمایه‌گذاران",
+    "تأمین‌کننده", "تأمین‌کنندگان", "پیشنهاددهنده", "پیشنهاددهندگان",
+    "کارفرما", "کارفرمایان", "فعال", "فعالان", "خصوصی", "عمومی",
+    "بزرگ", "کوچک", "مجاز", "ذی‌نفع", "ذی‌نفعان", "واقعی",
+    "دارای", "فاقد", "واجد", "خاص", "خاصی", "مرتبط", "متناسب",
+    "معتبر", "لازم", "موجود", "آماده", "مناسب", "مستقل", "محلی",
+    "بخواند", "بخوانند", "خواند", "خوانده", "خواندن", "بسنجد",
+    # These are common verb continuations after the Persian noun/verb
+    # homograph «شرکت». Treating them as organization names rewrites ordinary
+    # sentences such as «در مناقصه شرکت کرده است» as invented brands.
+    "کرد", "کرده", "کنند", "کند", "می", "می‌کند", "می‌کنند", "می‌شود",
+    "شود", "شده", "شد", "داشت", "دارد", "دارند", "گرفت", "گرفته",
 }
 _SUBJECT_STOPWORDS = _ENTITY_STOPWORDS | {
     "و", "یا", "از", "به", "با", "را", "که", "تا", "هر", "همان", "نیز",
@@ -82,6 +102,17 @@ class ContentSafetyValidator:
     ) -> list[ReviewIssue]:
         findings: list[ReviewIssue] = []
         for sentence in _sentences(text):
+            if _SELF_REFERENTIAL_SENTENCE.search(sentence):
+                findings.append(
+                    ReviewIssue(
+                        type="editorial_meta_language",
+                        severity="medium",
+                        description=f"Unsafe sentence: {sentence}",
+                        affected_units=[unit_id],
+                        recommendation="Remove the sentence that describes the article instead of helping the reader.",
+                    )
+                )
+                continue
             if self._has_unapproved_brand(sentence, plan, research):
                 findings.append(
                     self._issue(
@@ -112,9 +143,17 @@ class ContentSafetyValidator:
         unsafe = {self._quoted_sentence(item.description) for item in findings}
         if not unsafe:
             return text, []
-        replacement = self._safe_replacement(plan.language)
-        replaced = [replacement if sentence in unsafe else sentence for sentence in _sentences(text)]
-        return " ".join(replaced).strip(), findings
+        paragraphs = [item for item in re.split(r"\n\s*\n", text.strip()) if item.strip()]
+        safe_paragraphs = []
+        for paragraph in paragraphs:
+            kept = [sentence for sentence in _sentences(paragraph) if sentence not in unsafe]
+            if kept:
+                safe_paragraphs.append(" ".join(kept))
+        # Do not repeat a generic warning sentence for every removed claim.
+        # If every sentence in a unit was unsafe, retain one explicit pointer
+        # to the authoritative notice so the section remains usable.
+        safe_text = "\n\n".join(safe_paragraphs).strip()
+        return safe_text or self._safe_replacement(plan.language), findings
 
     def sanitize_contradictions(
         self,
@@ -161,9 +200,12 @@ class ContentSafetyValidator:
         for section in sections:
             sentences = _sentences(section.content)
             content = " ".join(
-                replacement if sentence in conflicting.get(section.section_index, set()) else sentence
+                sentence
                 for sentence in sentences
+                if sentence not in conflicting.get(section.section_index, set())
             ).strip()
+            if not content:
+                content = replacement
             sanitized.append(
                 SectionDraft(
                     section.section_index, section.heading, content,
@@ -192,8 +234,18 @@ class ContentSafetyValidator:
         return bool(
             _QUANTIFIED_CLAIM.search(sentence)
             or _OPERATIONAL_REQUIREMENT.search(sentence)
-            or _NAMED_OFFICIAL_ENTITY.search(sentence)
+            or any(
+                ContentSafetyValidator._is_named_entity_match(match)
+                for match in _NAMED_OFFICIAL_ENTITY.finditer(sentence)
+            )
         )
+
+    @staticmethod
+    def _is_named_entity_match(match: re.Match[str]) -> bool:
+        candidate = _normalized(match.group(1))
+        first_word = candidate.split(" ", 1)[0] if candidate else ""
+        first_word = re.sub(r"^\W+|\W+$", "", first_word, flags=re.UNICODE)
+        return bool(candidate and first_word not in _ENTITY_STOPWORDS)
 
     @staticmethod
     def _safe_replacement(language: str) -> str:
@@ -228,7 +280,7 @@ class ContentSafetyValidator:
             candidate = _normalized(match.group(1))
             candidate_words = candidate.split()
             if (
-                not candidate
+                not self._is_named_entity_match(match)
                 or candidate in _ENTITY_STOPWORDS
                 or (candidate_words and candidate_words[0] in _ENTITY_STOPWORDS)
             ):

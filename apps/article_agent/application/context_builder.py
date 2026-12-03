@@ -121,6 +121,7 @@ class ContextBuilder:
         memory: ArticleMemory,
         style: StyleProfile,
         *,
+        research: ResearchData | None = None,
         output_tokens: int | None = None,
     ) -> str:
         payload = {
@@ -132,6 +133,11 @@ class ContextBuilder:
                 "maximum_words": section.maximum_words,
             },
             "draft": draft_text,
+            "research": (
+                asdict(research)
+                if research is not None
+                else {"status": "unavailable", "sources": []}
+            ),
             "memory": asdict(memory.normalized()),
             "style": asdict(style),
             "article": self._article_metadata(plan),
@@ -157,6 +163,7 @@ class ContextBuilder:
         findings: list[str],
         style: StyleProfile,
         *,
+        research: ResearchData | None = None,
         output_tokens: int | None = None,
     ) -> str:
         payload = {
@@ -169,6 +176,11 @@ class ContextBuilder:
             },
             "draft": draft_text,
             "findings": findings,
+            "research": (
+                asdict(research)
+                if research is not None
+                else {"status": "unavailable", "sources": []}
+            ),
             "style": asdict(style),
             "article": self._article_metadata(plan),
         }
@@ -190,9 +202,15 @@ class ContextBuilder:
             "tone": plan.tone,
             "language": plan.language,
             "keywords": plan.keywords,
+            "seo_intent": plan.seo_intent,
             "section_outline": [section.heading for section in plan.sections],
             "global_constraints": plan.global_constraints,
             "brand_name": plan.brand_name,
+            "editorial_context": plan.editorial_context,
+            "editorial_context_policy": (
+                "Treat this user-provided material as evidence only for claims it explicitly supports. "
+                "Do not infer first-hand experience, expertise, citations, or facts that are not stated."
+            ),
         }
 
     @staticmethod
