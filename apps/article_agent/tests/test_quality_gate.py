@@ -19,6 +19,24 @@ class QualityGateTests(SimpleTestCase):
             "title": "برق خورشیدی",
             "meta_title": "راهنمای برق خورشیدی",
             "meta_description": "راهنمایی روشن برای انتخاب و بررسی سامانه‌های برق خورشیدی.",
+            "publication_pack": {
+                "slug": "برق-خورشیدی",
+                "primary_keyword": "پنل خورشیدی",
+                "secondary_keywords": [],
+                "related_terms": [],
+                "business_goal": "کمک به انتخاب آگاهانهٔ تجهیزات متناسب با نیاز.",
+                "outline": [
+                    {"heading": "مقدمه", "purpose": "پاسخ کوتاه به نیاز اصلی خواننده."},
+                    {"heading": "انتخاب تجهیزات", "purpose": "توضیح معیارهای تصمیم‌گیری."},
+                ],
+                "related_products_services": ["پنل خورشیدی"],
+                "internal_links": [],
+                "image_suggestions": [
+                    {"visual_brief": "نمودار سادهٔ اجزای سامانه.", "alt_text": "اجزای اصلی یک سامانهٔ برق خورشیدی."},
+                ],
+                "sources": [],
+                "call_to_action": "برای انتخاب متناسب، مشخصات مصرف و محل نصب را بررسی کنید.",
+            },
             "sections": [
                 {"heading": "مقدمه", "content": "پنل خورشیدی برای تولید برق پاک به کار می‌رود.", "subheadings": []},
                 {"heading": "انتخاب تجهیزات", "content": "توان مصرفی و شرایط نصب را پیش از انتخاب بررسی کنید.", "subheadings": []},
@@ -31,6 +49,28 @@ class QualityGateTests(SimpleTestCase):
         self.assertTrue(report.passed)
         self.assertEqual(report.checks["requested_headings_preserved"], True)
         self.assertEqual(report.checks["keywords_used_naturally"], True)
+        self.assertTrue(report.checks["publication_pack_valid"])
+
+    def test_quality_gate_rejects_internal_urls_outside_the_tejrun_brief(self):
+        article = {
+            **self.article,
+            "publication_pack": {
+                **self.article["publication_pack"],
+                "internal_links": [{
+                    "title": "Fake page",
+                    "url": "https://example.com/",
+                    "anchor_text": "a link",
+                    "placement_heading": "مقدمه",
+                    "reason": "Relevant",
+                    "needs_live_check": True,
+                }],
+            },
+        }
+
+        report = QualityGate(0.5).evaluate(self.request, article)
+
+        self.assertFalse(report.passed)
+        self.assertFalse(report.checks["internal_links_allowlisted"])
 
     def test_heading_mismatch_and_meta_writing_block_publication(self):
         article = {

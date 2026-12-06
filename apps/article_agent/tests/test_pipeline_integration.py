@@ -8,7 +8,9 @@ from apps.article_agent.application.full_article_pipeline import (
     FullArticlePipeline,
     QualityGate,
     article_markdown,
+    _parse_article,
 )
+from apps.article_agent.application.tejrun_briefs import load_tejrun_brief_context
 from apps.article_agent.domain import ArticleRequest
 
 
@@ -17,6 +19,24 @@ def article_payload(*, second_content="six seven eight nine ten eleven twelve th
         "title": "A complete article",
         "meta_title": "A useful article title",
         "meta_description": "A concise description that accurately describes the complete article.",
+        "publication_pack": {
+            "slug": "complete-article",
+            "primary_keyword": "one",
+            "secondary_keywords": [],
+            "related_terms": [],
+            "business_goal": "Help the reader understand the topic and choose a suitable next step.",
+            "outline": [
+                {"heading": "Introduction", "purpose": "Answer the main question directly."},
+                {"heading": "Details", "purpose": "Explain the practical considerations."},
+            ],
+            "related_products_services": [],
+            "internal_links": [],
+            "image_suggestions": [
+                {"visual_brief": "A simple explanatory diagram.", "alt_text": "Diagram of the main process."},
+            ],
+            "sources": [],
+            "call_to_action": "Review the requirements before choosing a solution.",
+        },
         "sections": [
             {"heading": "Introduction", "content": "one two three four five", "subheadings": []},
             {
@@ -109,7 +129,10 @@ class FullArticlePipelineTests(SimpleTestCase):
         self.assertEqual(llm.calls[1][1]["preferred_model"], "test-model")
         self.assertIn("پیشنهاد به سفارش‌دهنده", llm.calls[0][0])
         self.assertIn("ویراستار ارشد فارسی", llm.calls[0][0])
+        self.assertIn("مرجع برند و بریف تجران", llm.calls[0][0])
+        self.assertIn("فهرست مجاز پیشنهاد لینک داخلی", llm.calls[0][0])
         self.assertIn("پیش‌نویس کامل برای بازبینی", llm.calls[1][0])
+        self.assertIn("مرجع برند و بریف تجران", llm.calls[1][0])
         self.assertIn("اندازه‌گیری بدنهٔ پیش‌نویس با شمارشگر برنامه 23 کلمه است", llm.calls[1][0])
         self.assertIn("A practical example", llm.calls[1][0])
         self.assertEqual(
@@ -120,7 +143,35 @@ class FullArticlePipelineTests(SimpleTestCase):
         self.assertEqual(renderer.article["specialist_reviews"], [])
         self.assertEqual(checkpoints[-1]["final_article"]["title"], self.request.title)
         self.assertIn("متخصص طراحی سامانه‌های خورشیدی", renderer.article["editorial_review"]["review_board"])
+        self.assertEqual(renderer.article["seo_metadata"]["slug"], "complete-article")
+        self.assertEqual(renderer.article["seo_metadata"]["outline"][0]["heading"], "Introduction")
         self.assertEqual(result.document, b"docx-bytes")
+
+    def test_unapproved_links_and_unverified_sources_are_removed_from_publication_pack(self):
+        context = load_tejrun_brief_context()
+        payload = article_payload()
+        payload["publication_pack"]["internal_links"] = [{
+            "title": "Fake page",
+            "url": "https://tejrun.com/not-in-the-brief/",
+            "anchor_text": "a link",
+            "placement_heading": "Details",
+            "reason": "Relevant",
+        }]
+        payload["publication_pack"]["sources"] = [{
+            "title": "Unverified source",
+            "url": "https://example.com/fabricated",
+            "supports": "A technical claim",
+        }]
+
+        normalized = _parse_article(
+            json.dumps(payload, ensure_ascii=False),
+            request=self.request,
+            brief_context=context,
+        )
+
+        self.assertEqual(normalized["publication_pack"]["internal_links"], [])
+        self.assertEqual(normalized["publication_pack"]["sources"], [])
+        self.assertEqual(len(normalized["fact_check_notes"]), 2)
 
     def test_checkpoint_resume_runs_only_self_review_with_the_original_model(self):
         checkpoints = []

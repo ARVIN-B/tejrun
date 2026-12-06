@@ -118,18 +118,27 @@ class ArticleJobEndpointTests(TestCase):
         self.assertContains(response, 'max="10000"')
         self.assertNotContains(response, 'name="seo_intent"')
         self.assertNotContains(response, 'name="editorial_context"')
+        self.assertContains(response, "لینک‌های داخلی پیشنهادی")
+        self.assertContains(response, "image_suggestions")
 
     def test_job_status_exposes_brand_metadata_and_specialist_review_summary(self) -> None:
         article = Article.objects.create(owner=self.user, title="Status", word_count=1000, headings=["One"], keywords=[], brand_name="Brand")
         job = ArticleJob.objects.create(
             article=article,
-            result_payload={"article": {"seo_metadata": {"meta_title": "Title", "meta_description": "Description"}, "specialist_reviews": [{"role": "seo"}], "content_warnings": ["unsupported_operational_claim: sanitized"]}},
+            result_payload={"article": {"seo_metadata": {
+                "meta_title": "Title", "meta_description": "Description",
+                "slug": "solar-guide", "primary_keyword": "solar",
+                "internal_links": [{"title": "Solar", "url": "https://tejrun.com/solar/"}],
+            }, "specialist_reviews": [{"role": "seo"}], "content_warnings": ["unsupported_operational_claim: sanitized"]}},
             request_payload={"audience": "Readers"},
         )
         response = self.client.get(reverse("article_job_status", args=[job.pk]))
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["brand_name"], "Brand")
         self.assertEqual(response.json()["seo_metadata"]["meta_title"], "Title")
+        self.assertEqual(response.json()["seo_metadata"]["slug"], "solar-guide")
+        self.assertEqual(response.json()["seo_metadata"]["primary_keyword"], "solar")
+        self.assertEqual(len(response.json()["seo_metadata"]["internal_links"]), 1)
         self.assertEqual(response.json()["specialist_reviews"], [{"role": "seo"}])
         self.assertEqual(response.json()["content_warnings"], ["unsupported_operational_claim: sanitized"])
         self.assertEqual(response.json()["audience"], "Readers")
