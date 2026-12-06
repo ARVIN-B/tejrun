@@ -1,47 +1,66 @@
 import asyncio
 
-from django.test import SimpleTestCase, override_settings
+from django.test import SimpleTestCase
 
-from apps.article_agent.application.article_pipeline import ArticlePipeline
-from apps.article_agent.application.context_builder import ContextBuilder
-from apps.article_agent.application.memory import MemoryUpdater
-from apps.article_agent.application.planning import ArticlePlanner
-from apps.article_agent.application.services import GroundingResearcher, SectionReviewer, SectionWriter, SupplementWriter
-from apps.article_agent.domain import ArticleMemory, ArticleRequest, ReviewResult, StyleProfile
+from apps.article_agent.application.full_article_pipeline import (
+    FullArticlePipeline,
+    PipelineCancelled,
+    PipelineQualityError,
+    QualityGate,
+)
+from apps.article_agent.domain import ArticleRequest
 
 
-@override_settings(ARTICLE_AGENT_MAX_SECTION_REVISIONS=1)
 class ReviewRecoveryTests(SimpleTestCase):
-    def test_malformed_review_is_converted_to_a_bounded_failed_review(self):
+    def test_bad_structured_output_fails_without_emitting_a_partial_article(self):
         class Llm:
-            async def generate(self, prompt, **_kwargs):
-                return "not json" if "Review this one section" in prompt else "word " * 100
+            async def generate(self, _prompt, **_kwargs):
+                return "not json"
 
-        class Reviser:
-            async def revise(self, _plan, section, _draft, _review, _memory, _style, _research=None):
-                from apps.article_agent.domain import SectionDraft
-                return SectionDraft(section.index, section.heading, "fixed " * 100)
+        async def noop(*_args):
+            return None
 
-        async def run():
-            planner = ArticlePlanner()
-            plan = planner.create_plan(ArticleRequest("Topic", 500, ["Heading"], language="en"))
-            section = plan.sections[0]
-            pipeline = object.__new__(ArticlePipeline)
-            pipeline.reviewer = SectionReviewer(Llm(), ContextBuilder())
-            pipeline.reviser = Reviser()
-            pipeline.update_stage = lambda *_args: completed()
-            pipeline.cancelled = completed_false
-            draft = await SectionWriter(Llm(), ContextBuilder()).write(plan, section, ArticleMemory(), await GroundingResearcher().research(plan), StyleProfile(language="en"))
-            return await pipeline._review_with_revisions(plan, section, draft, ArticleMemory(), StyleProfile(language="en"), 1)
+        async def active():
+            return False
 
-        draft, review = asyncio.run(run())
-        self.assertFalse(review.passed)
-        self.assertEqual(draft.revision_number, 0)
+        pipeline = FullArticlePipeline(
+            llm=Llm(),
+            renderer=object(),
+            update_stage=noop,
+            persist_checkpoint=noop,
+            cancelled=active,
+            quality_gate=QualityGate(1.0),
+        )
+        request = ArticleRequest("Topic", 500, ["Heading"], language="en")
 
+        with self.assertRaisesRegex(PipelineQualityError, "invalid_json"):
+            asyncio.run(pipeline.run(request))
 
-async def completed():
-    return None
+    def test_cancelled_job_does_not_call_the_model(self):
+        class Llm:
+            calls = 0
 
+            async def generate(self, *_args, **_kwargs):
+                self.calls += 1
+                raise AssertionError("cancelled jobs must not call the model")
 
-async def completed_false():
-    return False
+        async def noop(*_args):
+            return None
+
+        async def cancelled():
+            return True
+
+        llm = Llm()
+        pipeline = FullArticlePipeline(
+            llm=llm,
+            renderer=object(),
+            update_stage=noop,
+            persist_checkpoint=noop,
+            cancelled=cancelled,
+            quality_gate=QualityGate(1.0),
+        )
+        request = ArticleRequest("Topic", 500, ["Heading"], language="en")
+
+        with self.assertRaises(PipelineCancelled):
+            asyncio.run(pipeline.run(request))
+        self.assertEqual(llm.calls, 0)

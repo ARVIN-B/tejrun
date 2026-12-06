@@ -122,6 +122,17 @@ class KnowledgeRetrievalTests(TestCase):
 
 
 class ChatModelFallbackTests(SimpleTestCase):
+    @staticmethod
+    def _chatbot_config(*, knowledge_revision=0):
+        return SimpleNamespace(
+            pk=100,
+            system_prompt="",
+            brand_name="",
+            knowledge_markdown="",
+            knowledge_revision=knowledge_revision,
+            website_url="",
+        )
+
     @override_settings(
         SOCIAL_MEDIA_CHATBOT_LLM_API_KEY="primary-key",
         SOCIAL_MEDIA_CHATBOT_DEFAULT_MODEL="primary-model",
@@ -129,6 +140,8 @@ class ChatModelFallbackTests(SimpleTestCase):
         SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_API_KEY="fallback-key",
         SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_BASE_URL="https://fallback.example/v1",
         SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL="fallback-model",
+        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL_2="",
+        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL_3="",
     )
     def test_fallback_is_used_after_primary_error_or_empty_response(self):
         for primary_agent in (
@@ -146,21 +159,146 @@ class ChatModelFallbackTests(SimpleTestCase):
                     "_create_agent",
                     side_effect=[primary_agent, fallback_agent],
                 ):
-                    config = SimpleNamespace(
-                        pk=100,
-                        system_prompt="",
-                        brand_name="",
-                        knowledge_markdown="",
-                        knowledge_revision=0,
-                        website_url="",
-                    )
-                    chatbot = AutoGenChatbot(config)
+                    chatbot = AutoGenChatbot(self._chatbot_config())
                     answer = asyncio.run(chatbot.chat("hello"))
                     asyncio.run(chatbot.close())
 
                 self.assertEqual(answer, "fallback answer")
                 self.assertEqual(primary_agent.calls, 1)
                 self.assertEqual(fallback_agent.calls, 1)
+
+    @override_settings(
+        SOCIAL_MEDIA_CHATBOT_LLM_API_KEY="primary-key",
+        SOCIAL_MEDIA_CHATBOT_DEFAULT_MODEL="primary-model",
+        SOCIAL_MEDIA_CHATBOT_DEFAULT_BASE_URL="https://primary.example/v1",
+        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_API_KEY="fallback-key",
+        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_BASE_URL="https://openrouter.ai/api/v1",
+        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL="haiku-model",
+        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL_2="qwen-model",
+        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL_3="deepseek-model",
+    )
+    @patch(
+        "apps.social_media_chatbot.infrastructure.ai.autogen_chatbot.retrieve_knowledge_context",
+        return_value=[{
+            "title": "Contact page",
+            "url": "https://example.test/contact",
+            "content": "Support: 09120000000",
+        }],
+    )
+    def test_ordered_fallbacks_receive_the_same_history_and_rag_prompt(
+        self, _mock_knowledge
+    ):
+        agents = [
+            _FakeAgent(error=RuntimeError("primary outage")),
+            _FakeAgent(error=RuntimeError("haiku unavailable")),
+            _FakeAgent(error=RuntimeError("qwen unavailable")),
+            _FakeAgent(response="answer from deepseek"),
+        ]
+        history = [SimpleNamespace(role="user", content="Earlier question")]
+        with patch.object(
+            AutoGenChatbot,
+            "_create_model_client",
+            side_effect=[_FakeClient() for _ in agents],
+        ) as create_client, patch.object(
+            AutoGenChatbot,
+            "_create_agent",
+            side_effect=agents,
+        ):
+            chatbot = AutoGenChatbot(self._chatbot_config(knowledge_revision=1))
+            answer = asyncio.run(
+                chatbot.chat("Current question", history=history)
+            )
+            asyncio.run(chatbot.close())
+
+        self.assertEqual(answer, "answer from deepseek")
+        self.assertEqual(
+            [call.args[0] for call in create_client.call_args_list],
+            ["primary-model", "haiku-model", "qwen-model", "deepseek-model"],
+        )
+        self.assertTrue(all(call.args[1] == "fallback-key" for call in create_client.call_args_list[1:]))
+        self.assertTrue(all(
+            call.args[2] == "https://openrouter.ai/api/v1"
+            for call in create_client.call_args_list[1:]
+        ))
+        self.assertEqual(len({agent.tasks[0] for agent in agents}), 1)
+        prompt = agents[0].tasks[0]
+        self.assertIn("Relevant bot-specific reference material", prompt)
+        self.assertIn("Support: 09120000000", prompt)
+        self.assertIn("Earlier question", prompt)
+        self.assertTrue(prompt.endswith("User: Current question"))
+
+    @override_settings(
+        SOCIAL_MEDIA_CHATBOT_LLM_API_KEY="primary-key",
+        SOCIAL_MEDIA_CHATBOT_DEFAULT_MODEL="primary-model",
+        SOCIAL_MEDIA_CHATBOT_DEFAULT_BASE_URL="https://primary.example/v1",
+        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_API_KEY="fallback-key",
+        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_BASE_URL="https://openrouter.ai/api/v1",
+        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL="haiku-model",
+        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL_2="qwen-model",
+        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL_3="deepseek-model",
+    )
+    def test_each_new_prompt_restarts_fallback_priority_at_model_one(self):
+        primary = _FakeAgent(error=RuntimeError("primary unavailable"))
+        first_fallback_first_prompt = _FakeAgent(
+            error=RuntimeError("first model unavailable on first prompt")
+        )
+        second_fallback = _FakeAgent(response="second model answer")
+        first_fallback_second_prompt = _FakeAgent(response="first model recovered")
+        with patch.object(
+            AutoGenChatbot,
+            "_create_model_client",
+            side_effect=[_FakeClient(), _FakeClient(), _FakeClient()],
+        ), patch.object(
+            AutoGenChatbot,
+            "_create_agent",
+            side_effect=[
+                primary,
+                first_fallback_first_prompt,
+                second_fallback,
+                primary,
+                first_fallback_second_prompt,
+            ],
+        ):
+            chatbot = AutoGenChatbot(self._chatbot_config())
+            first_answer = asyncio.run(chatbot.chat("first prompt"))
+            second_answer = asyncio.run(chatbot.chat("second prompt"))
+            asyncio.run(chatbot.close())
+
+        self.assertEqual(first_answer, "second model answer")
+        self.assertEqual(second_answer, "first model recovered")
+        self.assertEqual(first_fallback_first_prompt.calls, 1)
+        self.assertEqual(first_fallback_second_prompt.calls, 1)
+        self.assertEqual(second_fallback.calls, 1)
+
+    @override_settings(
+        SOCIAL_MEDIA_CHATBOT_LLM_API_KEY="",
+        SOCIAL_MEDIA_CHATBOT_DEFAULT_MODEL="",
+        SOCIAL_MEDIA_CHATBOT_DEFAULT_BASE_URL="",
+        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_API_KEY="fallback-key",
+        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_BASE_URL="https://openrouter.ai/api/v1",
+        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL="haiku-model",
+        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL_2="qwen-model",
+        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL_3="deepseek-model",
+    )
+    def test_fallback_chain_can_run_when_primary_is_not_configured(self):
+        fallback = _FakeAgent(response="fallback only answer")
+        with patch.object(
+            AutoGenChatbot,
+            "_create_model_client",
+            return_value=_FakeClient(),
+        ) as create_client, patch.object(
+            AutoGenChatbot,
+            "_create_agent",
+            return_value=fallback,
+        ):
+            chatbot = AutoGenChatbot(self._chatbot_config())
+            answer = asyncio.run(chatbot.chat("hello"))
+            asyncio.run(chatbot.close())
+
+        self.assertEqual(answer, "fallback only answer")
+        create_client.assert_called_once_with(
+            "haiku-model", "fallback-key", "https://openrouter.ai/api/v1"
+        )
 
 
 class _FakeClient:
@@ -169,13 +307,21 @@ class _FakeClient:
 
 
 class _FakeAgent:
-    def __init__(self, *, response=None, error=None):
+    def __init__(self, *, response=None, error=None, outcomes=None):
         self.response = response
         self.error = error
+        self.outcomes = list(outcomes or [])
         self.calls = 0
+        self.tasks = []
 
     async def run(self, *, task):
         self.calls += 1
+        self.tasks.append(task)
+        if self.outcomes:
+            outcome = self.outcomes.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return SimpleNamespace(messages=[SimpleNamespace(content=outcome)])
         if self.error is not None:
             raise self.error
         return SimpleNamespace(messages=[SimpleNamespace(content=self.response)])

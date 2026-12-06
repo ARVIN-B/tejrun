@@ -68,15 +68,13 @@ class ArticlePlanner:
             budget=budget,
             global_constraints=[
                 "Preserve the user-provided heading intent.",
-                "Answer the selected search intent for the stated audience; do not write for a ranking formula.",
-                "Add useful distinctions and practical detail supported by the supplied research or editorial context.",
+                "Answer the topic directly for the stated audience; do not write for a ranking formula.",
+                "Add useful distinctions and practical detail without inventing evidence.",
                 "Never invent experience, expertise, sources, statistics, or claims about the publisher.",
                 "Treat the requested word count as an editorial constraint, not a Google ranking factor.",
             ],
             coverage_requirements=request.headings,
             brand_name=request.brand_name,
-            seo_intent=request.seo_intent,
-            editorial_context=request.editorial_context,
         )
 
     def _create_budget(

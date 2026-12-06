@@ -84,6 +84,12 @@ SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_BASE_URL = _social_chatbot_env(
 SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL = _social_chatbot_env(
     "SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL"
 )
+SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL_2 = _social_chatbot_env(
+    "SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL_2"
+)
+SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL_3 = _social_chatbot_env(
+    "SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL_3"
+)
 SOCIAL_MEDIA_CHATBOT_RAG_TOP_K = int(
     _social_chatbot_env("SOCIAL_MEDIA_CHATBOT_RAG_TOP_K") or "5"
 )
@@ -268,7 +274,11 @@ if (
         "ARTICLE_AGENT_SOFT_TIME_LIMIT_MAX_RETRIES must be non-negative and "
         "ARTICLE_AGENT_SOFT_TIME_LIMIT_RETRY_DELAY_SECONDS must be positive."
     )
-ARTICLE_AGENT_MAX_WORD_COUNT = int(os.getenv("ARTICLE_AGENT_MAX_WORD_COUNT", "20000"))
+ARTICLE_AGENT_MAX_WORD_COUNT = int(os.getenv("ARTICLE_AGENT_MAX_WORD_COUNT", "10000"))
+if not 100 <= ARTICLE_AGENT_MAX_WORD_COUNT <= 10_000:
+    raise ImproperlyConfigured(
+        "ARTICLE_AGENT_MAX_WORD_COUNT must be between 100 and 10000."
+    )
 ARTICLE_AGENT_MAX_HEADINGS = int(os.getenv("ARTICLE_AGENT_MAX_HEADINGS", "10"))
 ARTICLE_AGENT_MAX_HEADING_LENGTH = int(
     os.getenv("ARTICLE_AGENT_MAX_HEADING_LENGTH", "255")
@@ -281,20 +291,25 @@ ARTICLE_AGENT_MAX_SECTION_REVISIONS = int(
     os.getenv("ARTICLE_AGENT_MAX_SECTION_REVISIONS", "2")
 )
 ARTICLE_AGENT_WORD_COUNT_TOLERANCE = float(
-    os.getenv("ARTICLE_AGENT_WORD_COUNT_TOLERANCE", "0.25")
+    os.getenv("ARTICLE_AGENT_WORD_COUNT_TOLERANCE", "0.20")
 )
 ARTICLE_AGENT_LLM_TIMEOUT_SECONDS = int(
-    os.getenv("ARTICLE_AGENT_LLM_TIMEOUT_SECONDS", "120")
+    os.getenv("ARTICLE_AGENT_LLM_TIMEOUT_SECONDS", "3600")
 )
 ARTICLE_AGENT_LLM_MAX_OUTPUT_TOKENS = int(
-    os.getenv("ARTICLE_AGENT_LLM_MAX_OUTPUT_TOKENS", "8192")
+    os.getenv("ARTICLE_AGENT_LLM_MAX_OUTPUT_TOKENS", "120000")
 )
-# This is a hard request-size guard, not a rate-limit setting.  Set it to the
-# context window of the deployed model.  Keeping a conservative default means
-# a mistaken model change fails safe (by splitting work) instead of sending an
-# oversized prompt to the provider.
+ARTICLE_AGENT_DRAFT_WORD_COUNT_FACTOR = float(
+    os.getenv("ARTICLE_AGENT_DRAFT_WORD_COUNT_FACTOR", "2.0")
+)
+if not 1.0 <= ARTICLE_AGENT_DRAFT_WORD_COUNT_FACTOR <= 3.0:
+    raise ImproperlyConfigured(
+        "ARTICLE_AGENT_DRAFT_WORD_COUNT_FACTOR must be between 1.0 and 3.0."
+    )
+# This is a hard request-size guard, not a rate-limit setting. It must match
+# the model configured for the Article Agent.
 ARTICLE_AGENT_LLM_CONTEXT_WINDOW_TOKENS = int(
-    os.getenv("ARTICLE_AGENT_LLM_CONTEXT_WINDOW_TOKENS", "8192")
+    os.getenv("ARTICLE_AGENT_LLM_CONTEXT_WINDOW_TOKENS", "1000000")
 )
 ARTICLE_AGENT_LLM_CONTEXT_SAFETY_TOKENS = int(
     os.getenv("ARTICLE_AGENT_LLM_CONTEXT_SAFETY_TOKENS", "256")
@@ -314,7 +329,7 @@ ARTICLE_AGENT_SPECIALIST_REVIEW_MAX_FINDINGS = int(
 ARTICLE_AGENT_SPECIALIST_REVIEW_ROLES = tuple(
     value.strip() for value in os.getenv(
         "ARTICLE_AGENT_SPECIALIST_REVIEW_ROLES",
-        "seo,persian_editor,article_writer,industrial_electrical,solar",
+        "seo,persian_editor,article_writer,industrial_electrical,electrician,solar",
     ).split(",") if value.strip()
 )
 ARTICLE_AGENT_METADATA_MAX_OUTPUT_TOKENS = int(
@@ -330,10 +345,10 @@ ARTICLE_AGENT_EMPTY_RESPONSE_RETRIES = int(
     os.getenv("ARTICLE_AGENT_EMPTY_RESPONSE_RETRIES", "1")
 )
 ARTICLE_AGENT_OUTPUT_TOKENS_PER_WORD = float(
-    os.getenv("ARTICLE_AGENT_OUTPUT_TOKENS_PER_WORD", "4.0")
+    os.getenv("ARTICLE_AGENT_OUTPUT_TOKENS_PER_WORD", "7.0")
 )
 ARTICLE_AGENT_OUTPUT_TOKEN_BUFFER = int(
-    os.getenv("ARTICLE_AGENT_OUTPUT_TOKEN_BUFFER", "128")
+    os.getenv("ARTICLE_AGENT_OUTPUT_TOKEN_BUFFER", "3000")
 )
 ARTICLE_AGENT_MAX_BUDGET_REPAIRS = int(
     os.getenv("ARTICLE_AGENT_MAX_BUDGET_REPAIRS", "3")
@@ -375,7 +390,7 @@ ARTICLE_AGENT_GROQ_REQUESTS_PER_MINUTE = int(
     os.getenv("ARTICLE_AGENT_GROQ_REQUESTS_PER_MINUTE", "30")
 )
 ARTICLE_AGENT_GROQ_TOKENS_PER_MINUTE = int(
-    os.getenv("ARTICLE_AGENT_GROQ_TOKENS_PER_MINUTE", "30000")
+    os.getenv("ARTICLE_AGENT_GROQ_TOKENS_PER_MINUTE", "500000")
 )
 ARTICLE_AGENT_GROQ_INPUT_TOKENS_PER_MINUTE = _optional_positive_int_env(
     "ARTICLE_AGENT_GROQ_INPUT_TOKENS_PER_MINUTE"
@@ -390,7 +405,7 @@ ARTICLE_AGENT_GROQ_SAFETY_MARGIN = float(
     os.getenv("ARTICLE_AGENT_GROQ_SAFETY_MARGIN", "0.90")
 )
 ARTICLE_AGENT_GROQ_LEASE_SECONDS = int(
-    os.getenv("ARTICLE_AGENT_GROQ_LEASE_SECONDS", "150")
+    os.getenv("ARTICLE_AGENT_GROQ_LEASE_SECONDS", "3660")
 )
 ARTICLE_AGENT_OPENROUTER_API_KEY = os.getenv(
     "OPENROUTER_NO_LIMIT_LLM_API_KEY", ""

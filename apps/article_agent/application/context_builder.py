@@ -202,15 +202,9 @@ class ContextBuilder:
             "tone": plan.tone,
             "language": plan.language,
             "keywords": plan.keywords,
-            "seo_intent": plan.seo_intent,
             "section_outline": [section.heading for section in plan.sections],
             "global_constraints": plan.global_constraints,
             "brand_name": plan.brand_name,
-            "editorial_context": plan.editorial_context,
-            "editorial_context_policy": (
-                "Treat this user-provided material as evidence only for claims it explicitly supports. "
-                "Do not infer first-hand experience, expertise, citations, or facts that are not stated."
-            ),
         }
 
     @staticmethod

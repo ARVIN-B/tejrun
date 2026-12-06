@@ -32,3 +32,19 @@ class DocxGeneratorTests(SimpleTestCase):
         self.assertTrue(heading.runs[0].bold)
         self.assertEqual(heading.runs[0].font.name, "B Nazanin")
         self.assertIn("w:bidi", heading._p.xml)
+
+    def test_nested_article_headings_are_real_word_heading_levels(self) -> None:
+        output = DocxGenerator().generate({
+            "title": "مقاله",
+            "sections": [{
+                "heading": "انتخاب تجهیزات",
+                "content": "پاراگراف اول.\n\nپاراگراف دوم.",
+                "subheadings": [{"heading": "اینورتر", "content": "توضیح فنی."}],
+            }],
+        })
+        document = Document(output)
+        headings = [(paragraph.text, paragraph.style.name) for paragraph in document.paragraphs if paragraph.style.name.startswith("Heading")]
+        self.assertEqual(headings, [("انتخاب تجهیزات", "Heading 2"), ("اینورتر", "Heading 3")])
+        text = [paragraph.text for paragraph in document.paragraphs]
+        self.assertIn("پاراگراف اول.", text)
+        self.assertIn("پاراگراف دوم.", text)

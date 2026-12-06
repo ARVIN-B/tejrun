@@ -1,56 +1,93 @@
 from django.test import SimpleTestCase
-from types import SimpleNamespace
 
-from apps.article_agent.application.article_pipeline import QualityGate
-from apps.article_agent.domain import ArticleRequest, SectionDraft
+from apps.article_agent.application.full_article_pipeline import (
+    QualityGate,
+    _section_word_targets,
+)
+from apps.article_agent.domain import ArticleRequest
 
 
 class QualityGateTests(SimpleTestCase):
-    def setUp(self) -> None:
-        self.request = ArticleRequest(title="Topic", word_count=20, headings=["One", "Two"], language="en")
-        self.sections = [
-            SectionDraft(0, "One", "one two three four"),
-            SectionDraft(1, "Two", "five six seven eight"),
-        ]
-        self.payload = {"conclusion": "nine", "FAQ": [{"question": f"q{index}", "answer": f"a{index}"} for index in range(4)], "common_mistakes": "ten", "applications": "eleven twelve"}
-        self.gate = QualityGate(0.5)
+    def setUp(self):
+        self.request = ArticleRequest(
+            "برق خورشیدی",
+            20,
+            ["مقدمه", "انتخاب تجهیزات"],
+            keywords=["پنل خورشیدی"],
+        )
+        self.article = {
+            "title": "برق خورشیدی",
+            "meta_title": "راهنمای برق خورشیدی",
+            "meta_description": "راهنمایی روشن برای انتخاب و بررسی سامانه‌های برق خورشیدی.",
+            "sections": [
+                {"heading": "مقدمه", "content": "پنل خورشیدی برای تولید برق پاک به کار می‌رود.", "subheadings": []},
+                {"heading": "انتخاب تجهیزات", "content": "توان مصرفی و شرایط نصب را پیش از انتخاب بررسی کنید.", "subheadings": []},
+            ],
+            "fact_check_notes": [],
+        }
 
-    def test_valid_article_passes(self) -> None:
-        self.assertTrue(self.gate.evaluate(self.request, self.sections, self.payload, [], True).passed)
+    def test_valid_complete_article_passes(self):
+        report = QualityGate(0.5).evaluate(self.request, self.article)
+        self.assertTrue(report.passed)
+        self.assertEqual(report.checks["requested_headings_preserved"], True)
+        self.assertEqual(report.checks["keywords_used_naturally"], True)
 
-    def test_missing_heading_empty_section_and_duplicate_heading_fail(self) -> None:
-        broken = [
-            SimpleNamespace(heading="One", content="content", word_count=1),
-            SimpleNamespace(heading="One", content="", word_count=0),
-        ]
-        report = self.gate.evaluate(self.request, broken, self.payload, [], True)
+    def test_heading_mismatch_and_meta_writing_block_publication(self):
+        article = {
+            **self.article,
+            "sections": [
+                {**self.article["sections"][0], "content": "در ادامه، نخست سازوکار را بررسی می‌کنیم."},
+                {**self.article["sections"][1], "heading": "مقدمه"},
+            ],
+        }
+        report = QualityGate(1.0).evaluate(self.request, article)
         self.assertFalse(report.passed)
-        self.assertFalse(report.checks["headings_preserved"])
-        self.assertFalse(report.checks["sections_non_empty"])
+        self.assertFalse(report.checks["requested_headings_preserved"])
+        self.assertFalse(report.checks["direct_publication_prose"])
 
-    def test_word_count_and_critical_issue_block_completion(self) -> None:
-        report = self.gate.evaluate(self.request, self.sections, self.payload, ["unsafe claim"], False)
+    def test_quality_gate_rejects_a_subtle_article_roadmap(self):
+        for roadmap in (
+            "در ادامه این مسیر، آشنایی با انتخاب تجهیزات به تصمیم بهتر کمک می‌کند.",
+            "در این متن، ارزیابی یک فراخوان از شناخت انواع مناقصه‌ها آغاز می‌شود.",
+            "در پایان این بخش، می‌توان هر فراخوان را با سه پرسش خلاصه کرد.",
+            "این متن برای پیمانکارانی نوشته شده که فرصت‌های خورشیدی را ارزیابی می‌کنند.",
+            "ظرفیت اجرایی شرکت در بخش‌های بعدی به‌تفصیل سنجیده می‌شود.",
+        ):
+            with self.subTest(roadmap=roadmap):
+                article = {
+                    **self.article,
+                    "sections": [
+                        {**self.article["sections"][0], "content": roadmap},
+                        self.article["sections"][1],
+                    ],
+                }
+                report = QualityGate(1.0).evaluate(self.request, article)
+                self.assertFalse(report.checks["direct_publication_prose"])
+
+    def test_word_budget_keeps_intro_and_conclusion_shorter_than_body(self):
+        request = ArticleRequest(
+            "مناقصات برق خورشیدی",
+            2_000,
+            ["مقدمه", "مناقصات", "پنل خورشیدی", "جمع‌بندی"],
+        )
+        targets = _section_word_targets(request, request.word_count)
+
+        self.assertEqual(sum(item["target_words"] for item in targets), 2_000)
+        self.assertLess(targets[0]["target_words"], targets[1]["target_words"])
+        self.assertLess(targets[3]["target_words"], targets[2]["target_words"])
+
+    def test_word_count_and_missing_keyword_fail(self):
+        article = {
+            **self.article,
+            "sections": [
+                {**self.article["sections"][0], "content": "کوتاه است."},
+                {**self.article["sections"][1], "content": "متن کوتاه."},
+            ],
+        }
+        request = ArticleRequest(
+            "برق خورشیدی", 20, ["مقدمه", "انتخاب تجهیزات"], keywords=["توربین بادی"]
+        )
+        report = QualityGate(0.1).evaluate(request, article)
         self.assertFalse(report.passed)
-        self.assertFalse(report.checks["no_critical_issues"])
-        self.assertFalse(report.checks["section_reviews_passed"])
-
-    def test_missing_required_keyword_blocks_completion(self) -> None:
-        request = ArticleRequest(title="Topic", word_count=20, headings=["One", "Two"], keywords=["required-keyword"], language="en")
-        report = self.gate.evaluate(request, self.sections, self.payload, [], True)
-        self.assertFalse(report.passed)
-        self.assertFalse(report.checks["keywords_covered"])
-
-    def test_keyword_validation_normalizes_persian_zero_width_characters(self) -> None:
-        request = ArticleRequest(title="Topic", word_count=20, headings=["One", "Two"], keywords=["سلام‌دنیا"], language="en")
-        sections = [SectionDraft(0, "One", "سلام دنیا one two"), SectionDraft(1, "Two", "five six seven eight")]
-        self.assertTrue(self.gate.evaluate(request, sections, self.payload, [], True).checks["keywords_covered"])
-
-    def test_faq_count_must_be_exactly_four(self) -> None:
-        payload = {**self.payload, "FAQ": [{"question": "q", "answer": "a"}] * 3}
-        report = self.gate.evaluate(self.request, self.sections, payload, [], True)
-        self.assertFalse(report.passed)
-
-    def test_failed_article_review_blocks_completion(self) -> None:
-        report = self.gate.evaluate(self.request, self.sections, self.payload, [], True, article_review_passed=False)
-        self.assertFalse(report.passed)
-        self.assertFalse(report.checks["article_review_passed"])
+        self.assertFalse(report.checks["word_count_within_tolerance"])
+        self.assertFalse(report.checks["keywords_used_naturally"])

@@ -72,25 +72,25 @@ class DomainContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "headings must not contain duplicates"):
             ArticleRequest(title="Topic", word_count=500, headings=["Intro", "intro"])
 
-    def test_article_request_keeps_editorial_context_and_search_intent(self) -> None:
+    def test_article_request_keeps_audience_without_removed_editorial_fields(self) -> None:
         request = ArticleRequest(
             title="Topic",
             word_count=500,
             headings=["Introduction"],
             audience="Solar project buyers",
-            seo_intent="commercial",
-            editorial_context="Use the supplied project data only.",
         )
 
         plan = ArticlePlanner().create_plan(request)
         self.assertEqual(plan.audience, "Solar project buyers")
-        self.assertEqual(plan.seo_intent, "commercial")
-        self.assertEqual(plan.editorial_context, "Use the supplied project data only.")
         self.assertEqual(plan.sections[0].must_include, [])
         self.assertEqual(
             {allocation.unit_id for allocation in plan.budget.allocations},
             {"section:0", "conclusion"},
         )
+
+    def test_article_request_rejects_more_than_ten_thousand_words(self) -> None:
+        with self.assertRaisesRegex(ValueError, "10,000 or fewer"):
+            ArticleRequest("Topic", 10_001, ["Introduction"])
 
     def test_article_planner_does_not_duplicate_a_user_supplied_conclusion_heading(self) -> None:
         plan = ArticlePlanner().create_plan(
@@ -305,7 +305,7 @@ class DomainContractTests(unittest.TestCase):
         ))
 
     def test_planner_budget_is_feasible_and_exact_for_required_sizes_and_heading_counts(self) -> None:
-        for total_words in (500, 1_000, 5_000, 10_000, 20_000):
+        for total_words in (500, 1_000, 5_000, 10_000):
             for heading_count in (1, 3, 10):
                 with self.subTest(total_words=total_words, heading_count=heading_count):
                     request = ArticleRequest(

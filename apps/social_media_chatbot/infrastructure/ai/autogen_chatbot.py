@@ -16,25 +16,37 @@ logger = logging.getLogger(__name__)
 class AutoGenChatbot:
     def __init__(self, chatbot_config):
         self.chatbot_config = chatbot_config
-        if not all((
+        self.primary_configured = all((
             settings.SOCIAL_MEDIA_CHATBOT_LLM_API_KEY,
             settings.SOCIAL_MEDIA_CHATBOT_DEFAULT_MODEL,
             settings.SOCIAL_MEDIA_CHATBOT_DEFAULT_BASE_URL,
-        )):
+        ))
+        self.fallback_models = self._configured_fallback_models()
+        if not self.primary_configured and not self.fallback_models:
             raise ImproperlyConfigured(
-                "Set SOCIAL_MEDIA_CHATBOT_LLM_API_KEY, "
-                "SOCIAL_MEDIA_CHATBOT_LLM_MODEL and "
-                "SOCIAL_MEDIA_CHATBOT_LLM_BASE_URL in the chatbot env file."
+                "Configure the primary social chatbot LLM or the fallback "
+                "LLM API key, base URL, and at least one fallback model."
             )
         self.system_message = self._system_message()
-        self.model_client = self._create_model_client(
-            settings.SOCIAL_MEDIA_CHATBOT_DEFAULT_MODEL,
-            settings.SOCIAL_MEDIA_CHATBOT_LLM_API_KEY,
-            settings.SOCIAL_MEDIA_CHATBOT_DEFAULT_BASE_URL,
+        self.model_client = None
+        self.fallback_model_clients = {}
+
+    @staticmethod
+    def _configured_fallback_models() -> tuple[str, ...]:
+        if not (
+            settings.SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_API_KEY
+            and settings.SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_BASE_URL
+        ):
+            return ()
+
+        configured = (
+            settings.SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL,
+            getattr(settings, "SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL_2", ""),
+            getattr(settings, "SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL_3", ""),
         )
-        self.agent = self._create_agent(self.model_client)
-        self.fallback_model_client = None
-        self.fallback_agent = None
+        # Preserve priority order while avoiding duplicate calls if env values
+        # accidentally point at the same model.
+        return tuple(dict.fromkeys(model.strip() for model in configured if model.strip()))
 
     @staticmethod
     def _create_model_client(model: str, api_key: str, base_url: str):
@@ -58,6 +70,30 @@ class AutoGenChatbot:
             system_message=self.system_message,
         )
 
+    def _get_primary_agent(self):
+        if self.model_client is None:
+            self.model_client = self._create_model_client(
+                settings.SOCIAL_MEDIA_CHATBOT_DEFAULT_MODEL,
+                settings.SOCIAL_MEDIA_CHATBOT_LLM_API_KEY,
+                settings.SOCIAL_MEDIA_CHATBOT_DEFAULT_BASE_URL,
+            )
+        # AutoGen agents retain in-memory turn state. Recreate them per prompt
+        # so persisted chat history and this prompt's RAG are the only context.
+        return self._create_agent(self.model_client)
+
+    def _get_fallback_agent(self, model: str):
+        client = self.fallback_model_clients.get(model)
+        if client is None:
+            client = self._create_model_client(
+                model,
+                settings.SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_API_KEY,
+                settings.SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_BASE_URL,
+            )
+            self.fallback_model_clients[model] = client
+        # Keep each model attempt isolated and rebuild context from this bot's
+        # persisted conversation and active knowledge revision on every prompt.
+        return self._create_agent(client)
+
     @staticmethod
     def _response_text(result) -> str:
         messages = getattr(result, "messages", None) or []
@@ -72,7 +108,9 @@ class AutoGenChatbot:
                     if getattr(item, "text", None)
                 ]
                 if parts:
-                    return "\n".join(parts)
+                    answer = "\n".join(part for part in parts if part).strip()
+                    if answer:
+                        return answer
         raise RuntimeError("The language model returned an empty response")
 
     def _system_message(self) -> str:
@@ -149,39 +187,55 @@ class AutoGenChatbot:
 
         prompt = "\n".join(prompt_parts)
 
-        try:
-            return self._response_text(await self.agent.run(task=prompt))
-        except Exception as primary_error:
-            fallback_configured = all((
-                settings.SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_API_KEY,
-                settings.SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_BASE_URL,
-                settings.SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL,
-            ))
-            if not fallback_configured:
-                raise
-            logger.warning(
-                "Primary LLM failed for chatbot id=%s (%s); trying configured fallback",
-                self.chatbot_config.pk,
-                type(primary_error).__name__,
-            )
+        last_error = None
+        if self.primary_configured:
             try:
-                if self.fallback_model_client is None:
-                    self.fallback_model_client = self._create_model_client(
-                        settings.SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL,
-                        settings.SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_API_KEY,
-                        settings.SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_BASE_URL,
-                    )
-                    self.fallback_agent = self._create_agent(self.fallback_model_client)
-                response = self._response_text(
-                    await self.fallback_agent.run(task=prompt)
+                return self._response_text(
+                    await self._get_primary_agent().run(task=prompt)
                 )
-                logger.info("Fallback LLM succeeded for chatbot id=%s", self.chatbot_config.pk)
+            except Exception as exc:
+                last_error = exc
+                logger.warning(
+                    "Primary LLM failed for chatbot id=%s (%s); trying fallback chain",
+                    self.chatbot_config.pk,
+                    type(exc).__name__,
+                )
+
+        for model in self.fallback_models:
+            try:
+                response = self._response_text(
+                    await self._get_fallback_agent(model).run(task=prompt)
+                )
+                logger.info(
+                    "Fallback LLM model %s succeeded for chatbot id=%s",
+                    model,
+                    self.chatbot_config.pk,
+                )
                 return response
-            except Exception:
-                logger.exception("Fallback LLM failed for chatbot id=%s", self.chatbot_config.pk)
-                raise
+            except Exception as exc:
+                last_error = exc
+                logger.warning(
+                    "Fallback LLM model %s failed for chatbot id=%s (%s)",
+                    model,
+                    self.chatbot_config.pk,
+                    type(exc).__name__,
+                )
+
+        if last_error is not None:
+            raise last_error
+        raise ImproperlyConfigured(
+            "No social chatbot LLM is configured for this request."
+        )
 
     async def close(self):
-        await self.model_client.close()
-        if self.fallback_model_client is not None:
-            await self.fallback_model_client.close()
+        clients = [self.model_client, *self.fallback_model_clients.values()]
+        for client in clients:
+            if client is None:
+                continue
+            try:
+                await client.close()
+            except Exception as exc:
+                logger.warning(
+                    "Could not close social chatbot LLM client (%s)",
+                    type(exc).__name__,
+                )

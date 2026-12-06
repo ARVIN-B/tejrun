@@ -26,12 +26,12 @@ class ExecutionPathTests(TransactionTestCase):
 
     @override_settings(MEDIA_ROOT=tempfile.gettempdir())
     @patch("apps.article_agent.application.job_execution.GroqClient")
-    @patch("apps.article_agent.application.job_execution.ArticlePipeline")
-    def test_execution_service_uses_article_pipeline_and_marks_job_completed(self, pipeline_class, client_class) -> None:
+    @patch("apps.article_agent.application.job_execution.FullArticlePipeline")
+    def test_execution_service_uses_full_article_pipeline_and_marks_job_completed(self, pipeline_class, client_class) -> None:
         client_class.return_value.close = AsyncMock()
         pipeline = pipeline_class.return_value
         pipeline.run = AsyncMock(return_value=PipelineResult(
-            article={"title": "Pipeline title", "sections": [{"heading": "Heading", "content": "content"}], "conclusion": "end", "FAQ": [], "common_mistakes": "mistakes", "applications": "uses"},
+            article={"title": "Pipeline title", "sections": [{"heading": "Heading", "content": "content", "subheadings": []}]},
             document=b"docx", quality_report=QualityReport(True, 100, 100, 0.25),
         ))
 
@@ -39,10 +39,13 @@ class ExecutionPathTests(TransactionTestCase):
 
         self.job.refresh_from_db()
         pipeline.run.assert_awaited_once()
-        self.assertIsNotNone(pipeline_class.call_args.kwargs["specialist_reviewer"])
-        self.assertIsNotNone(pipeline_class.call_args.kwargs["metadata_service"])
+        self.assertIsNotNone(pipeline_class.call_args.kwargs["quality_gate"])
+        self.assertIsNotNone(pipeline_class.call_args.kwargs["renderer"])
         self.assertEqual(self.job.status, JobStatus.COMPLETED)
         self.assertTrue(self.job.output_file.name)
+        section = self.job.article.sections.get(position=0)
+        self.assertEqual(section.heading, "Heading")
+        self.assertTrue(section.review_payload["passed"])
 
     @patch("apps.article_agent.tasks.ArticleJobExecutionService.execute")
     def test_celery_task_invokes_execution_service_with_job_id_only(self, execute) -> None:
@@ -141,11 +144,11 @@ class ExecutionPathTests(TransactionTestCase):
         self.assertIsNotNone(self.job.completed_at)
 
     @patch("apps.article_agent.application.job_execution.GroqClient")
-    @patch("apps.article_agent.application.job_execution.ArticlePipeline")
+    @patch("apps.article_agent.application.job_execution.FullArticlePipeline")
     def test_duplicate_execution_version_is_claimed_once(self, pipeline_class, client_class) -> None:
         client_class.return_value.close = AsyncMock()
         pipeline_class.return_value.run = AsyncMock(return_value=PipelineResult(
-            article={"title": "Pipeline title", "sections": [], "conclusion": "end", "FAQ": [], "common_mistakes": "mistakes", "applications": "uses"},
+            article={"title": "Pipeline title", "sections": []},
             document=b"docx", quality_report=QualityReport(True, 100, 100, 0.25),
         ))
         service = ArticleJobExecutionService()
@@ -174,14 +177,32 @@ class ExecutionPathTests(TransactionTestCase):
         self.job.refresh_from_db()
         self.assertEqual(self.job.status, JobStatus.QUEUED)
 
-    def test_edit_checkpoint_keeps_the_accepted_review_marker_for_resume(self) -> None:
+    def test_final_result_persists_nested_headings_and_clears_checkpoint(self) -> None:
         import asyncio
-        service = ArticleJobExecutionService()
-        draft = type("Draft", (), {"section_index": 0, "heading": "Heading", "content": "accepted content"})()
-        asyncio.run(service._persist_section(self.job.pk, self.job.execution_version, self.job.article_id, draft, {"passed": True}))
-        asyncio.run(service._persist_section(self.job.pk, self.job.execution_version, self.job.article_id, draft, {"edited": True}))
+        self.job.checkpoint_payload = {"full_article_draft": {"stale": True}}
+        self.job.save(update_fields=["checkpoint_payload"])
+        article = {
+            "title": "Pipeline title",
+            "sections": [{
+                "heading": "Heading",
+                "content": "Introduction.",
+                "subheadings": [{"heading": "A child heading", "content": "Nested content."}],
+            }],
+        }
+        asyncio.run(ArticleJobExecutionService._persist_result(
+            self.job.pk,
+            self.job.execution_version,
+            self.job.article_id,
+            article,
+            b"docx",
+            {"passed": True},
+        ))
+        self.job.refresh_from_db()
         row = self.job.article.sections.get(position=0)
-        self.assertEqual(row.review_payload, {"passed": True, "edited": True})
+        self.assertEqual(row.review_payload, {"passed": True, "review_scope": "full_article_self_review"})
+        self.assertIn("### A child heading", row.content)
+        self.assertEqual(self.job.checkpoint_payload, {})
+        self.assertEqual(self.job.status, JobStatus.COMPLETED)
 
     def test_job_state_machine_rejects_illegal_terminal_resurrection(self) -> None:
         self.assertTrue(JobStatus.can_transition(JobStatus.QUEUED, JobStatus.PLANNING))

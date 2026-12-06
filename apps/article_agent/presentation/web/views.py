@@ -50,8 +50,6 @@ def create_article_job(request):
     title = request.POST.get("title", "").strip()
     brand_name = " ".join(request.POST.get("brand_name", "").split())
     audience = " ".join(request.POST.get("audience", "").split()) or "general readers"
-    seo_intent = request.POST.get("seo_intent", "informational").strip()
-    editorial_context = request.POST.get("editorial_context", "").strip()
     headings = [" ".join(value.split()) for value in request.POST.getlist("headings") if value.strip()]
     keywords = _keywords(request.POST.get("keywords", ""))
     try: word_count = int(request.POST.get("word_count", ""))
@@ -62,10 +60,6 @@ def create_article_job(request):
         return JsonResponse({"success": False, "error": "Brand name must be 160 characters or fewer."}, status=400)
     if not audience or len(audience) > 240:
         return JsonResponse({"success": False, "error": "Audience must be 240 characters or fewer."}, status=400)
-    if seo_intent not in {"informational", "commercial", "transactional", "navigational"}:
-        return JsonResponse({"success": False, "error": "Choose a valid search intent."}, status=400)
-    if len(editorial_context) > 6000:
-        return JsonResponse({"success": False, "error": "Editorial context must be 6000 characters or fewer."}, status=400)
     if len(keywords) > settings.ARTICLE_AGENT_MAX_KEYWORDS or any(len(item) > settings.ARTICLE_AGENT_MAX_KEYWORD_LENGTH for item in keywords):
         return JsonResponse({"success": False, "error": "Too many or overly long keywords."}, status=400)
     article = Article.objects.create(owner=request.user, title=title, word_count=word_count, headings=headings, keywords=keywords, brand_name=brand_name)
@@ -79,8 +73,6 @@ def create_article_job(request):
             "headings": headings,
             "keywords": keywords,
             "audience": audience,
-            "seo_intent": seo_intent,
-            "editorial_context": editorial_context,
         },
     )
     _enqueue_article_job(job.pk, job.execution_version)
@@ -134,7 +126,6 @@ def job_status(request, job_id):
         "keywords": job.article.keywords,
         "word_count": job.article.word_count,
         "audience": request_payload.get("audience", "general readers"),
-        "seo_intent": request_payload.get("seo_intent", "informational"),
         "seo_metadata": article_result.get("seo_metadata", {}),
         "editorial_review": article_result.get("editorial_review", {}),
         "quality_report": result_payload.get("quality_report", {}),
@@ -179,7 +170,9 @@ def retry_job(request, job_id):
         job.status, job.progress, job.current_stage, job.error_message, job.error_code = JobStatus.QUEUED, 0, "Queued", "", ""
         job.execution_version += 1
         job.completed_at = None
-        job.save(update_fields=["status", "progress", "current_stage", "error_message", "error_code", "execution_version", "completed_at", "updated_at"])
+        job.checkpoint_payload = {}
+        job.result_payload = {}
+        job.save(update_fields=["status", "progress", "current_stage", "error_message", "error_code", "execution_version", "completed_at", "checkpoint_payload", "result_payload", "updated_at"])
         execution_version = job.execution_version
     _enqueue_article_job(job.pk, execution_version)
     return JsonResponse({"success": True, "status": JobStatus.QUEUED})

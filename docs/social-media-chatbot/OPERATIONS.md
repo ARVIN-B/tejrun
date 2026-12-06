@@ -107,11 +107,17 @@ swap. Knowledge chunks remain isolated by chatbot ID and active knowledge
 revision. `SOCIAL_MEDIA_CHATBOT_MAX_RAG_CHUNKS` defaults to 5000; publication
 fails atomically if a site's content exceeds that limit.
 
-If the primary chat model errors or returns an empty answer, the social chatbot
-tries the separately configured `SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_API_KEY`,
-`SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_BASE_URL`, and
-`SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL`. Keep these in the ignored,
-mode-600 `.env.social_media_chatbot` file; never print or commit the key.
+If the primary chat model errors during setup or generation, or returns an
+empty answer, the social chatbot tries the fallback models in this order:
+`SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL`, `_MODEL_2`, then `_MODEL_3`. All use
+the separately configured `SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_API_KEY` and
+`SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_BASE_URL`. Each attempt receives the same
+prompt, persisted conversation history, and bot-specific RAG context. A new
+user message starts the chain again at `_MODEL`; AutoGen agents are recreated
+per prompt so switching providers does not lose or mix conversation state.
+Keep the key and URL in the ignored, mode-600 `.env.social_media_chatbot`
+file; never print or commit the key. Restart Django and the `social_chatbot`
+worker after changing these values.
 
 Keep the model runtime in `/opt/tejrun-embeddings/.venv`, separate from the
 shared Django environment used by other apps. Install

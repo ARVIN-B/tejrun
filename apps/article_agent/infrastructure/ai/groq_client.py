@@ -151,6 +151,7 @@ class GroqClient:
             ),
         )
         self._model_clients: dict[object, OpenAIChatCompletionClient] = {}
+        self.last_model: str | None = None
 
     @staticmethod
     def _route_from_settings() -> ModelRoute:
@@ -213,9 +214,9 @@ class GroqClient:
                 model_info={
                     "vision": False,
                     "function_calling": False,
-                    "json_output": False,
+                    "json_output": settings.ARTICLE_AGENT_OPENROUTER_ENABLED,
                     "family": "unknown",
-                    "structured_output": False,
+                    "structured_output": settings.ARTICLE_AGENT_OPENROUTER_ENABLED,
                 },
                 max_tokens=settings.ARTICLE_AGENT_LLM_MAX_OUTPUT_TOKENS,
             )
@@ -378,6 +379,7 @@ class GroqClient:
         operation: str = "writing",
         output_tokens: int | None = None,
         response_format: dict[str, Any] | None = None,
+        preferred_model: str | None = None,
         _credential_slot: int = 1,
         _attempted_credential_slots: frozenset[int] = frozenset(),
     ) -> str:
@@ -388,7 +390,11 @@ class GroqClient:
             settings.ARTICLE_AGENT_LLM_MAX_OUTPUT_TOKENS, max(1, output_tokens)
         )
         input_tokens = self.estimate_input_tokens(prompt)
-        candidates = self.route.candidates(operation)
+        candidates = (
+            (preferred_model,)
+            if preferred_model
+            else self.route.candidates(operation)
+        )
         if (
             input_tokens
             + output_tokens
@@ -438,13 +444,10 @@ class GroqClient:
                     
                     create_args = {"max_tokens": output_tokens}
                     if settings.ARTICLE_AGENT_OPENROUTER_ENABLED:
-                        # Haiku 5.5 spends adaptive thinking tokens from the
-                        # same completion budget. Disable that for prose calls;
-                        # keep the OpenAI gpt-oss fallback on a supported low
-                        # reasoning level.
-                        create_args["reasoning_effort"] = (
-                            "none" if model.startswith("anthropic/") else "low"
-                        )
+                        # Haiku 5.5 prose quality benefits from a small amount
+                        # of planning. Sonnet 5.5 also requires reasoning and
+                        # rejects "none", so use its supported low setting.
+                        create_args["reasoning_effort"] = "low"
                     else:
                         create_args["reasoning_effort"] = "low"
                     if response_format is not None:
@@ -479,6 +482,12 @@ class GroqClient:
                             actual_input_tokens=usage[0],
                             actual_output_tokens=usage[1],
                         )
+                    finish_reason = str(getattr(result, "finish_reason", "")).lower()
+                    if finish_reason in {"length", "max_tokens", "max_output_tokens"}:
+                        raise ProviderTransientError(
+                            model=model,
+                            detail=f"completion_truncated:finish_reason={finish_reason}",
+                        )
                     content = result.content
                     if not isinstance(content, str) or not content.strip():
                         raise ProviderEmptyResponseError(
@@ -504,6 +513,7 @@ class GroqClient:
                             model,
                             operation,
                         )
+                    self.last_model = model
                     return content
                 except asyncio.CancelledError:
                     if reservation is not None:
@@ -546,6 +556,7 @@ class GroqClient:
                             operation=operation,
                             output_tokens=output_tokens,
                             response_format=response_format,
+                            preferred_model=preferred_model,
                             _credential_slot=next_slot,
                             _attempted_credential_slots=attempted_slots,
                         )

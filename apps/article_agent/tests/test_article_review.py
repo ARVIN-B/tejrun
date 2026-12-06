@@ -1,5 +1,6 @@
 import asyncio
 import unittest
+from django.test import override_settings
 
 from apps.article_agent.application.context_builder import ContextBuilder
 from apps.article_agent.application.planning import ArticlePlanner
@@ -126,6 +127,12 @@ class ArticleReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(edited[0].content, original[0].content)
         self.assertNotEqual(edited[1].content, original[1].content)
 
+    @override_settings(
+        ARTICLE_AGENT_LLM_MAX_OUTPUT_TOKENS=2048,
+        ARTICLE_AGENT_OUTPUT_TOKENS_PER_WORD=4.0,
+        ARTICLE_AGENT_OUTPUT_TOKEN_BUFFER=128,
+        ARTICLE_AGENT_GROQ_TOKENS_PER_MINUTE=8000,
+    )
     async def test_final_editor_splits_a_long_section_at_safe_boundaries(self):
         class Llm:
             calls = []

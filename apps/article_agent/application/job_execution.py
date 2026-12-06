@@ -1,31 +1,20 @@
-"""Django persistence adapter around the asynchronous ArticlePipeline."""
+"""Django persistence adapter around full-article authoring and self-review."""
 
 import asyncio
-from dataclasses import asdict
 
 from asgiref.sync import sync_to_async
-from django.conf import settings
 from django.core.files.base import ContentFile
 from django.db import connections, transaction
 from django.utils import timezone
 
-from apps.article_agent.application.article_pipeline import (
-    ArticlePipeline, PipelineCancelled, PipelineQualityError, QualityGate,
+from apps.article_agent.application.article_pipeline import PipelineCancelled, PipelineQualityError
+from apps.article_agent.application.full_article_pipeline import (
+    FullArticlePipeline, QualityGate, section_markdown,
 )
-from apps.article_agent.application.context_builder import ContextBuilder
-from apps.article_agent.application.memory import MemoryUpdater
-from apps.article_agent.application.planning import ArticlePlanner
-from apps.article_agent.application.services import (
-    ArticleReviewer, FinalEditor, GroundingResearcher, RevisionService,
-    SectionReviewer, SectionWriter, SupplementWriter,
-)
-from apps.article_agent.application.seo_metadata import SeoMetadataService
-from apps.article_agent.application.specialist_review import SpecialistReviewCoordinator
-from apps.article_agent.domain import ArticleMemory, ArticleRequest, SectionDraft
-from apps.article_agent.domain.serialization import article_plan_to_dict, quality_report_to_dict
+from apps.article_agent.domain import ArticleRequest
+from apps.article_agent.domain.serialization import quality_report_to_dict
 from apps.article_agent.infrastructure.ai.groq_client import GroqClient
 from apps.article_agent.infrastructure.document.docx_generator import DocxGenerator
-from apps.article_agent.infrastructure.research import HttpResearchProvider
 from apps.article_agent.models import ArticleJob, ArticleSection, JobStatus
 
 
@@ -47,47 +36,23 @@ class ArticleJobExecutionService:
             title=article.title, word_count=article.word_count, headings=article.headings,
             keywords=article.keywords, language=article.language, brand_name=article.brand_name,
             audience=request_payload.get("audience", "general readers"),
-            seo_intent=request_payload.get("seo_intent", "informational"),
-            editorial_context=request_payload.get("editorial_context", ""),
         )
-        memory = ArticleMemory(**{
-            key: value for key, value in job.memory_payload.items()
-            if key in ArticleMemory.__dataclass_fields__
-        }).normalized()
-        persisted_rows = await sync_to_async(list)(
-            ArticleSection.objects.filter(article_id=article.pk).order_by("position")
-        )
-        completed_sections = {
-            row.position: SectionDraft(row.position, row.heading, row.content)
-            for row in persisted_rows if row.content and row.review_payload.get("passed")
-        }
         llm = GroqClient()
-        context_builder = ContextBuilder()
-        http_research = HttpResearchProvider(timeout=settings.ARTICLE_AGENT_RESEARCH_TIMEOUT_SECONDS)
         try:
-            pipeline = ArticlePipeline(
-                planner=ArticlePlanner(), researcher=GroundingResearcher(
-                    settings.ARTICLE_AGENT_RESEARCH_MODE, http_research if http_research.configured else None,
-                ),
-                writer=SectionWriter(llm, context_builder), reviewer=SectionReviewer(llm, context_builder),
-                reviser=RevisionService(llm, context_builder), memory_updater=MemoryUpdater(),
-                article_reviewer=ArticleReviewer(llm, context_builder), final_editor=FinalEditor(llm, context_builder),
-                supplement_writer=SupplementWriter(llm, context_builder),
-                specialist_reviewer=SpecialistReviewCoordinator(llm, context_builder),
-                metadata_service=SeoMetadataService(llm, context_builder), quality_gate=QualityGate(),
-                renderer=DocxGenerator(), context_builder=context_builder,
+            pipeline = FullArticlePipeline(
+                llm=llm, renderer=DocxGenerator(), quality_gate=QualityGate(),
                 update_stage=lambda status, progress, stage, section: self._update_stage(job_id, execution_version, status, progress, stage, section),
-                persist_plan=lambda plan: self._persist_plan(job_id, execution_version, plan),
-                persist_section=lambda draft, review: self._persist_section(job_id, execution_version, article.pk, draft, review),
-                persist_memory=lambda updated: self._persist_memory(job_id, execution_version, updated),
                 persist_checkpoint=lambda checkpoint: self._persist_checkpoint(job_id, execution_version, checkpoint),
                 cancelled=lambda: self._cancel_requested(job_id, execution_version),
             )
-            result = await pipeline.run(request, memory, completed_sections, job.checkpoint_payload)
+            result = await pipeline.run(request, job.checkpoint_payload)
             if await self._cancel_requested(job_id, execution_version):
                 await self._mark_cancelled(job_id, execution_version)
                 return
-            await self._persist_result(job_id, execution_version, result.article, result.document, quality_report_to_dict(result.quality_report))
+            await self._persist_result(
+                job_id, execution_version, article.pk, result.article, result.document,
+                quality_report_to_dict(result.quality_report),
+            )
         except PipelineCancelled:
             await self._mark_cancelled(job_id, execution_version)
         except PipelineQualityError:
@@ -135,36 +100,6 @@ class ArticleJobExecutionService:
         await sync_to_async(update, thread_sensitive=True)()
 
     @staticmethod
-    async def _persist_plan(job_id: int, execution_version: int, plan) -> None:
-        await sync_to_async(ArticleJob.objects.filter(pk=job_id, execution_version=execution_version).update)(
-            plan_payload=article_plan_to_dict(plan), total_sections=len(plan.sections), updated_at=timezone.now()
-        )
-
-    @staticmethod
-    async def _persist_section(job_id: int, execution_version: int, article_id: int, draft, review: dict) -> None:
-        def persist() -> None:
-            with transaction.atomic():
-                if not ArticleJob.objects.filter(pk=job_id, execution_version=execution_version).exists():
-                    return
-                row, _created = ArticleSection.objects.get_or_create(
-                    article_id=article_id, position=draft.section_index,
-                    defaults={"heading": draft.heading, "content": draft.content,
-                              "review_payload": review, "execution_version": execution_version},
-                )
-                if not _created:
-                    row.heading, row.content = draft.heading, draft.content
-                    row.review_payload = {**row.review_payload, **review}
-                    row.execution_version = execution_version
-                    row.save(update_fields=["heading", "content", "review_payload", "execution_version"])
-        await sync_to_async(persist, thread_sensitive=True)()
-
-    @staticmethod
-    async def _persist_memory(job_id: int, execution_version: int, memory: ArticleMemory) -> None:
-        await sync_to_async(ArticleJob.objects.filter(pk=job_id, execution_version=execution_version).update)(
-            memory_payload=asdict(memory), updated_at=timezone.now()
-        )
-
-    @staticmethod
     async def _persist_checkpoint(job_id: int, execution_version: int, checkpoint: dict) -> None:
         await sync_to_async(ArticleJob.objects.filter(pk=job_id, execution_version=execution_version).update)(
             checkpoint_payload=checkpoint, updated_at=timezone.now()
@@ -183,14 +118,32 @@ class ArticleJobExecutionService:
         )
 
     @staticmethod
-    async def _persist_result(job_id: int, execution_version: int, article: dict, document: bytes, report: dict) -> None:
+    async def _persist_result(
+        job_id: int, execution_version: int, article_id: int, article: dict,
+        document: bytes, report: dict,
+    ) -> None:
         def save() -> None:
             with transaction.atomic():
                 job = ArticleJob.objects.select_for_update().get(pk=job_id)
                 if job.execution_version != execution_version or job.status == JobStatus.CANCEL_REQUESTED:
                     return
+                ArticleSection.objects.filter(article_id=article_id).delete()
+                review = {"passed": True, "review_scope": "full_article_self_review"}
+                ArticleSection.objects.bulk_create([
+                    ArticleSection(
+                        article_id=article_id,
+                        position=position,
+                        heading=section["heading"],
+                        content=section_markdown(section),
+                        review_payload=review,
+                        execution_version=execution_version,
+                    )
+                    for position, section in enumerate(article["sections"])
+                ])
                 job.result_payload = {"article": article, "quality_report": report}
+                job.checkpoint_payload = {}
+                job.total_sections = len(article["sections"])
                 job.output_file.save(f"article-{job.article_id}.docx", ContentFile(document), save=False)
                 job.status, job.progress, job.current_stage, job.completed_at = JobStatus.COMPLETED, 100, "Completed", timezone.now()
-                job.save(update_fields=["result_payload", "output_file", "status", "progress", "current_stage", "completed_at", "updated_at"])
+                job.save(update_fields=["result_payload", "checkpoint_payload", "total_sections", "output_file", "status", "progress", "current_stage", "completed_at", "updated_at"])
         await sync_to_async(save, thread_sensitive=True)()

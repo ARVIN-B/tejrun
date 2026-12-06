@@ -12,6 +12,7 @@ from apps.article_agent.infrastructure.ai.groq_client import (
     ProviderContextLimitError,
     ProviderEmptyResponseError,
     ProviderRateLimitError,
+    ProviderTransientError,
 )
 from apps.article_agent.infrastructure.rate_limit import (
     QuotaLimit,
@@ -183,7 +184,7 @@ class GroqClientGenerationTests(SimpleTestCase):
         ARTICLE_AGENT_OPENROUTER_ENABLED=True,
         ARTICLE_AGENT_PRIMARY_MODEL="anthropic/claude-haiku-5.5",
     )
-    def test_openrouter_generation_disables_adaptive_reasoning_for_prose_budget(self) -> None:
+    def test_openrouter_generation_uses_low_reasoning_for_prose_quality(self) -> None:
         limiter = FakeLimiter()
         model = FakeModelClient(response())
         client = self.make_client(
@@ -196,8 +197,47 @@ class GroqClientGenerationTests(SimpleTestCase):
         )
         self.assertEqual(
             model.calls[0]["extra_create_args"],
-            {"max_tokens": 256, "reasoning_effort": "none"},
+            {"max_tokens": 256, "reasoning_effort": "low"},
         )
+
+    @override_settings(
+        ARTICLE_AGENT_OPENROUTER_ENABLED=True,
+        ARTICLE_AGENT_PRIMARY_MODEL="anthropic/claude-sonnet-5.5",
+        ARTICLE_AGENT_REVIEW_MODEL="anthropic/claude-sonnet-5.5",
+    )
+    def test_sonnet_keeps_mandatory_reasoning_enabled(self) -> None:
+        limiter = FakeLimiter()
+        model = FakeModelClient(response())
+        client = self.make_client(
+            limiter=limiter,
+            clients={"anthropic/claude-sonnet-5.5": model},
+        )
+
+        asyncio.run(client.generate("متن کوتاه", output_tokens=256))
+
+        self.assertEqual(
+            model.calls[0]["extra_create_args"],
+            {"max_tokens": 256, "reasoning_effort": "low"},
+        )
+
+    @override_settings(
+        ARTICLE_AGENT_OPENROUTER_ENABLED=True,
+        ARTICLE_AGENT_PRIMARY_MODEL="anthropic/claude-haiku-5.5",
+        ARTICLE_AGENT_FALLBACK_MODELS=(),
+        ARTICLE_AGENT_FALLBACK_ON_TRANSIENT_FAILURES=False,
+    )
+    def test_truncated_provider_completion_is_not_returned_as_article_text(self) -> None:
+        limiter = FakeLimiter()
+        truncated = response("{\"partial\":", 10, 100)
+        truncated.finish_reason = "length"
+        model = FakeModelClient(truncated)
+        client = self.make_client(
+            limiter=limiter,
+            clients={"anthropic/claude-haiku-5.5": model},
+        )
+
+        with self.assertRaisesRegex(ProviderTransientError, "completion_truncated"):
+            asyncio.run(client.generate("متن کوتاه", output_tokens=256))
 
     @override_settings(
         ARTICLE_AGENT_OPENROUTER_ENABLED=True,

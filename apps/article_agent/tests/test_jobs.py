@@ -40,7 +40,7 @@ class ArticleJobEndpointTests(TestCase):
         self.assertEqual(job.request_payload["brand_name"], "انرژی نو")
 
     @patch("apps.article_agent.presentation.web.views.generate_article_task.apply_async")
-    def test_create_job_persists_audience_intent_and_editorial_context(self, apply_async) -> None:
+    def test_create_job_ignores_removed_search_intent_and_editorial_context(self, apply_async) -> None:
         response = self.client.post(
             reverse("article_job_create"),
             {
@@ -57,11 +57,8 @@ class ArticleJobEndpointTests(TestCase):
         self.assertEqual(response.status_code, 201)
         job = ArticleJob.objects.get()
         self.assertEqual(job.request_payload["audience"], "مدیران خرید")
-        self.assertEqual(job.request_payload["seo_intent"], "commercial")
-        self.assertEqual(
-            job.request_payload["editorial_context"],
-            "فقط از داده‌های تأییدشده استفاده کن.",
-        )
+        self.assertNotIn("seo_intent", job.request_payload)
+        self.assertNotIn("editorial_context", job.request_payload)
 
     @patch("apps.article_agent.presentation.web.views.generate_article_task.apply_async")
     def test_blank_audience_defaults_to_general_readers(self, apply_async) -> None:
@@ -118,13 +115,16 @@ class ArticleJobEndpointTests(TestCase):
         self.assertContains(response, 'name="headings_text"')
         self.assertContains(response, 'setInterval(poll,3000)')
         self.assertContains(response, 'name="brand_name"')
+        self.assertContains(response, 'max="10000"')
+        self.assertNotContains(response, 'name="seo_intent"')
+        self.assertNotContains(response, 'name="editorial_context"')
 
     def test_job_status_exposes_brand_metadata_and_specialist_review_summary(self) -> None:
         article = Article.objects.create(owner=self.user, title="Status", word_count=1000, headings=["One"], keywords=[], brand_name="Brand")
         job = ArticleJob.objects.create(
             article=article,
             result_payload={"article": {"seo_metadata": {"meta_title": "Title", "meta_description": "Description"}, "specialist_reviews": [{"role": "seo"}], "content_warnings": ["unsupported_operational_claim: sanitized"]}},
-            request_payload={"audience": "Readers", "seo_intent": "commercial"},
+            request_payload={"audience": "Readers"},
         )
         response = self.client.get(reverse("article_job_status", args=[job.pk]))
         self.assertEqual(response.status_code, 200)
@@ -133,7 +133,7 @@ class ArticleJobEndpointTests(TestCase):
         self.assertEqual(response.json()["specialist_reviews"], [{"role": "seo"}])
         self.assertEqual(response.json()["content_warnings"], ["unsupported_operational_claim: sanitized"])
         self.assertEqual(response.json()["audience"], "Readers")
-        self.assertEqual(response.json()["seo_intent"], "commercial")
+        self.assertNotIn("seo_intent", response.json())
 
     def test_quality_gate_failure_status_exposes_failed_sections_and_actionable_fixes(self) -> None:
         article = Article.objects.create(
@@ -173,8 +173,14 @@ class ArticleJobEndpointTests(TestCase):
     def test_failed_job_can_be_retried_but_completed_job_cannot(self, apply_async) -> None:
         article = Article.objects.create(owner=self.user, title="Retry", word_count=1000, headings=["One"], keywords=[])
         job = ArticleJob.objects.create(article=article, status=JobStatus.FAILED)
+        job.checkpoint_payload = {"old": "draft"}
+        job.result_payload = {"old": "result"}
+        job.save(update_fields=["checkpoint_payload", "result_payload"])
 
         self.assertEqual(self.client.post(reverse("article_job_retry", args=[job.pk])).status_code, 200)
+        job.refresh_from_db()
+        self.assertEqual(job.checkpoint_payload, {})
+        self.assertEqual(job.result_payload, {})
         job.status = JobStatus.COMPLETED
         job.save()
         self.assertEqual(self.client.post(reverse("article_job_retry", args=[job.pk])).status_code, 409)

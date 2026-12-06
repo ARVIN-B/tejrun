@@ -66,8 +66,6 @@ class ArticleRequest:
     tone: str = DEFAULT_TONE
     purpose: str = "inform"
     brand_name: str = ""
-    seo_intent: str = "informational"
-    editorial_context: str = ""
 
     def __post_init__(self) -> None:
         self.language = _non_empty(self.language, "language")
@@ -90,18 +88,12 @@ class ArticleRequest:
         self.tone = _non_empty(self.tone, "tone")
         self.purpose = _non_empty(self.purpose, "purpose")
         self.brand_name = " ".join(self.brand_name.split())
-        self.seo_intent = _non_empty(self.seo_intent, "seo_intent")
-        self.editorial_context = self.editorial_context.strip()
         if len(self.brand_name) > 160:
             raise ValueError("brand_name must be 160 characters or fewer.")
         if len(self.audience) > 240:
             raise ValueError("audience must be 240 characters or fewer.")
-        if len(self.editorial_context) > 6000:
-            raise ValueError("editorial_context must be 6000 characters or fewer.")
-        if self.seo_intent not in {
-            "informational", "commercial", "transactional", "navigational"
-        }:
-            raise ValueError("seo_intent is invalid.")
+        if self.word_count > 10_000:
+            raise ValueError("word_count must be 10,000 or fewer.")
 
 
 @dataclass(slots=True)
@@ -217,10 +209,8 @@ class ArticlePlan:
     sections: list[SectionPlan]
     budget: ArticleBudget
     global_constraints: list[str] = field(default_factory=list)
-    seo_intent: str = "informational"
     coverage_requirements: list[str] = field(default_factory=list)
     brand_name: str = ""
-    editorial_context: str = ""
 
     def __post_init__(self) -> None:
         self.title = _non_empty(self.title, "title")
@@ -246,13 +236,9 @@ class ArticlePlan:
         self.keywords = _unique_strings(self.keywords)
         self.global_constraints = _unique_strings(self.global_constraints)
         self.coverage_requirements = _unique_strings(self.coverage_requirements)
-        self.seo_intent = _non_empty(self.seo_intent, "seo_intent")
         self.brand_name = " ".join(self.brand_name.split())
-        self.editorial_context = self.editorial_context.strip()
         if len(self.brand_name) > 160:
             raise ValueError("brand_name must be 160 characters or fewer.")
-        if len(self.editorial_context) > 6000:
-            raise ValueError("editorial_context must be 6000 characters or fewer.")
 
 
 @dataclass(slots=True)
@@ -433,7 +419,7 @@ class QualityReport:
 
 
 SpecialistRole = Literal[
-    "seo", "persian_editor", "article_writer", "industrial_electrical", "solar"
+    "seo", "persian_editor", "article_writer", "industrial_electrical", "electrician", "solar"
 ]
 SpecialistScope = Literal["section", "article"]
 

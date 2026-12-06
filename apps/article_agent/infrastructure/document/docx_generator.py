@@ -53,6 +53,7 @@ class DocxGenerator:
                 self._add_heading(
                     document,
                     heading,
+                    level=2,
                 )
 
             if content:
@@ -60,6 +61,14 @@ class DocxGenerator:
                     document,
                     content,
                 )
+
+            for subheading in section.get("subheadings", []):
+                child_heading = subheading.get("heading", "").strip()
+                child_content = subheading.get("content", "").strip()
+                if child_heading:
+                    self._add_heading(document, child_heading, level=3)
+                if child_content:
+                    self._add_content(document, child_content)
 
         # ============================================
         # Conclusion
@@ -218,8 +227,11 @@ class DocxGenerator:
         self,
         document: Document,
         text: str,
+        *,
+        level: int = 2,
     ) -> None:
-        paragraph = document.add_paragraph()
+        level = min(3, max(2, level))
+        paragraph = document.add_paragraph(style=f"Heading {level}")
 
         self._set_paragraph_rtl(paragraph)
 
@@ -227,7 +239,7 @@ class DocxGenerator:
 
         self._set_run_font(
             run,
-            size=self.HEADING_SIZE,
+            size=self.HEADING_SIZE if level == 2 else self.FONT_SIZE,
             bold=True,
         )
 
@@ -236,24 +248,25 @@ class DocxGenerator:
         document: Document,
         text: str,
     ) -> None:
-        paragraph = document.add_paragraph()
+        paragraphs = [part.strip() for part in text.replace("\r\n", "\n").split("\n\n") if part.strip()]
+        for content in paragraphs or [text]:
+            paragraph = document.add_paragraph()
 
-        self._set_paragraph_rtl(paragraph)
+            self._set_paragraph_rtl(paragraph)
+            self._set_paragraph_alignment(
+                paragraph,
+                WD_ALIGN_PARAGRAPH.JUSTIFY,
+            )
 
-        self._set_paragraph_alignment(
-            paragraph,
-            WD_ALIGN_PARAGRAPH.JUSTIFY,
-        )
+            paragraph.paragraph_format.space_after = Pt(8)
+            paragraph.paragraph_format.line_spacing = 1.5
 
-        paragraph.paragraph_format.space_after = Pt(8)
-        paragraph.paragraph_format.line_spacing = 1.5
+            run = paragraph.add_run(content)
 
-        run = paragraph.add_run(text)
-
-        self._set_run_font(
-            run,
-            size=self.FONT_SIZE,
-        )
+            self._set_run_font(
+                run,
+                size=self.FONT_SIZE,
+            )
 
     def _add_faq_question(
         self,
