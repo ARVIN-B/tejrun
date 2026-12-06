@@ -22,14 +22,12 @@ regenerating the draft. A user-triggered retry clears that checkpoint and starts
 again.
 
 The output gate checks the requested title and H2 order, metadata lengths,
-target word-count tolerance, the 10,000-word ceiling, keyword presence,
-self-referential roadmaps, and duplicate paragraphs. The review prompt asks for
-a narrower internal word range to leave room for model variation; the
-publication gate still uses the configured tolerance. The submitted title is
-preserved exactly; the model's SEO alternative is kept in `meta_title`. The
-DOCX renderer writes real Word Heading 2 and Heading 3 styles and separates
-prose paragraphs. It does not claim to detect or guarantee the absence of AI
-authorship.
+the configured word-count tolerance, a stricter 15% target band, the 10,000-word
+ceiling, keyword presence, self-referential roadmaps, and duplicate paragraphs.
+The submitted title is preserved exactly; the model's SEO alternative is kept
+in `meta_title`. The DOCX renderer writes real Word Heading 2 and Heading 3
+styles and separates prose paragraphs. It does not claim to detect or guarantee
+the absence of AI authorship.
 
 The creation form accepts a title, target word count, audience, headings,
 keywords, and optional brand. Search intent and the free-form specific
@@ -47,8 +45,10 @@ the estimated input plus completion reservation for a single full-article
 request; the provider still enforces the account's own limits.
 
 The maximum accepted request is 10,000 words. The default word-count tolerance
-is 20 percent; the hard maximum applies separately even for a request whose
-target is 10,000 words.
+is 20 percent, with a second publication check requiring the final article to
+land within 15 percent of the requested target. The hard maximum applies
+separately even for a request whose target is 10,000 words. Word count is the
+user's requested editorial constraint, not an SEO ranking formula.
 
 The writer first prepares a longer complete draft using
 `ARTICLE_AGENT_DRAFT_WORD_COUNT_FACTOR` (default `2.0`). For the self-review,
@@ -58,29 +58,49 @@ configured tolerance and hard 10,000-word ceiling. The factor is configurable
 from 1.0 to 3.0.
 
 Fact-check notes are preserved and surfaced as content warnings in the job
-list. The model's self-review has no independent source feed in this flow, so
-current tender dates, financial guarantees, technical standards and vendor
-specifications must be checked against primary documents when the job reports
-them.
+list. `completed` means the structured-output and editorial quality gates
+passed; it does not mean claims were independently checked against sources.
+The current full-article flow has no configured research provider, so current
+tender dates, financial guarantees, technical standards, prices, and vendor
+specifications must not be presented as verified facts without primary-source
+evidence. The writer is instructed to qualify or omit details it cannot support.
+
+## Search quality guidance
+
+The prompt prioritizes useful, accurate, original, people-first content and
+natural keyword use. Google's guidance does not prescribe a preferred article
+word count; the app's count is the user's editorial request. Google's systems
+may also select a page excerpt instead of its supplied meta description, so
+the app's 60-character title and 160-character description limits are internal
+editing bounds, not ranking guarantees. See [Google's people-first content
+guidance](https://developers.google.com/search/docs/fundamentals/creating-helpful-content),
+[spam policies](https://developers.google.com/search/docs/essentials/spam-policies),
+and [snippet guidance](https://developers.google.com/search/docs/appearance/snippet).
 
 ## Acceptance evidence
 
 - [x] `manage.py check` passes.
-- [x] All 140 Article Agent tests pass, including exact two-call flow, selected-model
-  continuity, checkpoint resume, heading preservation, and form field removal.
+- [x] The earlier 140-test Article Agent baseline passed before this re-audit.
+  All 141 tests now pass using a disposable isolated test database; the
+  configured application role cannot create databases or install `vector`, so
+  the test database was prepared separately and dropped after the run. The 11
+  tests covering the changed pipeline and quality gate also pass.
+- [x] After the re-audit changes, all 11 targeted quality-gate and full-pipeline
+  tests pass, including the stricter target band.
 - [x] A live 2,000-word Persian sample completes both calls and the DOCX opens.
 - [x] The sample is reviewed for direct prose, natural Persian, factual caution,
   repetition, paragraph variation, and H2/H3 integrity.
-- [ ] Web and Article Agent worker restart successfully; no other service is
-  restarted.
+- [x] Web and Article Agent worker restart successfully; no other service is
+  restarted. Deployment evidence is in `FULL_ARTICLE_REFACTOR_TASKS.md`.
 
 ## Live sample result
 
-`sample/article-63-refactor-2000.md` and `.docx` contain the accepted test
-article. It has 1,861 words against a 2,000-word target and passed the configured
-20% gate, all title/metadata/heading/keyword/direct-prose/duplicate checks, and
-the 10,000-word ceiling. Both model calls used the configured Claude Haiku 5.5
-model. The DOCX opened and contains Word Heading 2 and Heading 3 styles. Four
-fact-check notes remain visible as content warnings. This is an editorial
-assessment, not a guarantee about AI detectors or a substitute for checking
-changing legal and technical claims.
+`sample/article-63-refactor-2000-v18.md` and `.docx` contain the latest accepted
+test article. It has 1,824 words against a 2,000-word target and passed the
+configured 20% gate and the 15% target band, all title/metadata/heading/keyword/
+direct-prose/duplicate checks, and the 10,000-word ceiling. Both model calls
+used the configured Claude Haiku 5.5 model. Its DOCX opens with four Word
+Heading 2 styles; no H3 was needed in this run. The earlier v17 DOCX also
+validated Heading 3 output. One technical/source note remains visible in full
+in the job UI; it is not independently verified because the research provider
+is disabled. This editorial review cannot guarantee AI-detector outcomes.

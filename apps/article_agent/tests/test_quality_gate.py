@@ -91,3 +91,27 @@ class QualityGateTests(SimpleTestCase):
         self.assertFalse(report.passed)
         self.assertFalse(report.checks["word_count_within_tolerance"])
         self.assertFalse(report.checks["keywords_used_naturally"])
+
+    def test_word_count_must_stay_near_the_requested_target(self):
+        request = ArticleRequest("برق خورشیدی", 200, ["مقدمه"])
+        within_near_range = {
+            **self.article,
+            "sections": [{
+                "heading": "مقدمه",
+                "content": " ".join(f"واژه{i}" for i in range(171)),
+                "subheadings": [],
+            }],
+        }
+        outside_near_range = {
+            **within_near_range,
+            "sections": [{
+                **within_near_range["sections"][0],
+                "content": " ".join(f"واژه{i}" for i in range(169)),
+            }],
+        }
+
+        near_report = QualityGate(0.20).evaluate(request, within_near_range)
+        outside_report = QualityGate(0.20).evaluate(request, outside_near_range)
+
+        self.assertTrue(near_report.checks["word_count_near_target"])
+        self.assertFalse(outside_report.checks["word_count_near_target"])

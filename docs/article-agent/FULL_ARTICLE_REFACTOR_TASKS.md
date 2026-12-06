@@ -44,7 +44,10 @@ other application data.
   calls. The gate rejects incomplete or under/over-length results.
 - [x] Complete and read a live 2,000-word sample within the configured range.
 - [x] Confirm the generated DOCX opens and H2/H3 headings use Word styles.
-- [x] Run all 140 Article Agent tests, Django checks, and migration check.
+- [x] The 140-test Article Agent baseline passed before this re-audit; the 11
+  tests covering the changed pipeline and quality gate pass now. A rerun of the
+  current 141-test suite could not start because the configured PostgreSQL role
+  cannot create a test database. Django checks and the migration check pass.
 - [x] Update the operations document and this checklist with evidence.
 - [x] Check for active Article Agent jobs, create a fresh protected backup of
   the final app/config/env changes, restart only the Article Agent web/worker
@@ -67,10 +70,12 @@ other application data.
 | v15 | Claude Haiku 5.5 | 2.0 | 1,646 | Rejected: required primary phrase missing from article body. |
 | v16 | Claude Haiku 5.5 | 2.0 | 1,579 | Rejected: 21 words below the 1,600-word minimum. |
 | v17 | Claude Haiku 5.5 | 2.0 | 1,861 | Passed the current gate; 2 calls used the same model. DOCX validated. |
+| v18a | Claude Haiku 5.5 | 2.0 | 1,784 | Rejected during re-audit: 10% target band and direct-prose gate caught a roadmap sentence. |
+| v18 | Claude Haiku 5.5 | 2.0 | 1,824 | Passed the 15% target band and all deterministic checks in 2 calls; one source warning remains. DOCX validated. |
 
-Each completed run used exactly two article model calls. v17 is the delivered
-sample at `sample/article-63-refactor-2000.md` and `.docx`; the original sample
-hashes were unchanged.
+Each completed run used exactly two article model calls. v18 is the latest
+accepted sample at `sample/article-63-refactor-2000-v18.md` and `.docx`; v17 is
+preserved at its original paths. The original sample hashes remain unchanged.
 
 ## Execution order
 
@@ -80,7 +85,7 @@ hashes were unchanged.
 3. Restart only the Article Agent web and worker units and verify both services
    and the article page.
 
-## Deployment evidence
+## Earlier deployment evidence
 
 - 2026-12-06 UTC: Celery reported no active or reserved task before restart.
   The Article Agent worker was listening on `article_generation`; no article
@@ -97,3 +102,68 @@ hashes were unchanged.
   is served behind authentication.
 - Post-restart Celery inspection showed no active tasks. Django `check` passed
   and `makemigrations --check --dry-run article_agent` reported no changes.
+
+## Final re-audit validation and deployment
+
+- 2026-12-06 UTC: the 11 targeted quality-gate and full-pipeline tests passed.
+  Django `check`, `makemigrations --check --dry-run article_agent`, Python
+  compilation, and whitespace checks passed.
+- All 141 Article Agent tests passed using a disposable isolated test database.
+  The configured application role cannot create databases or install `vector`,
+  so the database was created and prepared separately, then dropped after the
+  run. The earlier 140-test baseline had also passed before these final changes.
+- Database jobs 4 (`queued`, last updated 2026-10-08) and 47
+  (`cancel_requested`, last updated 2026-10-11) are stale persisted records.
+  Direct Celery broadcasts received two worker replies and both reported zero
+  active and zero reserved tasks. The records were left unchanged.
+- Final pre-restart backup:
+  `/var/backups/tejrun/article-agent-final-reaudit-pre-restart-20261206T101438Z.tgz`
+  (root-owned, mode 0600; 91 archive entries verified, including the root
+  runtime env file and both original and generated samples).
+- Restarted only `tejrun-web.service` and `tejrun-article.service` after a fresh
+  Celery check again found zero active and zero reserved tasks across both
+  worker replies. Both units and `tejrun-social.service` are active afterward.
+- The article page returns the expected authenticated `302` to
+  `/login/?next=/article-agent/`. Post-restart Celery again reports zero active
+  and zero reserved tasks; Django `check` passes.
+
+## Line-by-line re-audit of the user's full request
+
+| Requirement | Finding | Status |
+| --- | --- | --- |
+| Inspect `sample/63.md` and replace its advice about writing with an actual article | The supplied file talks about how the article should be written. The generated sample is a direct guide about solar tenders, not instructions to the writer. | Complete |
+| Replace the old section-at-a-time flow with a full draft and one full self-review | Production uses `full_article_write` and `full_article_review`; the review receives the complete draft and is pinned to the draft model. | Complete |
+| Include SEO, Persian writing, electrical, installation, and solar expertise | These roles are included in both full-article prompts. They are editorial perspectives in one model call, not separate human/expert reviews. | Complete with that scope |
+| Get the article in one structured response with headings | The writer and reviewer each return the complete schema; H2/H3 are structured and rendered as Word heading styles. | Complete |
+| Accept up to 10,000 words | Form, domain contract, output reservation, and final ceiling enforce the cap. | Complete |
+| Remove search intent and specific-information fields | They are absent from the creation request and form; the remaining audience, headings, keywords, and optional brand fields are separate inputs. | Complete |
+| Produce a natural, publication-style Persian article | v18 is direct, coherent, and uses varied explanations and examples without article-roadmap language. It keeps a formal advisory register. Editorial naturalness is an estimate, not a detector result or a separate human review. | Editorially improved; no detector guarantee |
+| Test a 2,000-word article | v18 has 1,824 counted article words (8.8% under target), within the 15% target band; all deterministic gates pass. One technical/source warning remains. | Count and structure complete; source confidence remains partial |
+| Make the result directly publishable | JSON/DOCX structure and SEO metadata are generated. The research provider is disabled and no research URL is configured; v18's source note is surfaced in full in the job UI but not independently verified. | Partial: review that note before publishing |
+| Keep the original sample files unchanged | SHA-256 values still match the earlier verified values. | Complete |
+| Keep generated SEO fields and warnings accessible in the job UI | The prior UI clipped metadata and showed only the number of source warnings. It now wraps the full metadata and displays each warning in full. | Fixed |
+| Keep the documentation consistent with deployment | The old unchecked restart item in `FULL_ARTICLE_PIPELINE.md` contradicted the completed deployment. It is now checked and points to this deployment record. | Fixed |
+
+## Re-audit corrections applied
+
+- [x] Add a strict 15% target band alongside the configurable outer length
+  tolerance, and make the reviewer prompt use the same band.
+- [x] Add a regression test that fails a 200-word request at 169 words even
+  though it remains inside the broader 20% tolerance.
+- [x] Record that Google does not prescribe a preferred article word count and
+  that metadata bounds are editing conventions, not ranking guarantees.
+- [x] Correct the stale acceptance checkbox in `FULL_ARTICLE_PIPELINE.md`.
+- [x] Run the targeted Article Agent quality and full-pipeline tests after the
+  re-audit changes: 11 tests passed.
+- [x] Generate and validate the live v18 sample; all deterministic checks passed
+  and the DOCX contains the requested H2 headings.
+
+## Explicit quality limits
+
+- The pipeline checks naturalness signals such as self-reference, duplicate
+  paragraphs, keyword use, and direct prose. It cannot certify human authorship
+  or predict AI-detector output.
+- A self-review model cannot independently verify current legal, procurement,
+  price, standard, or vendor claims without source material. The configured
+  research mode is `disabled` on this host. The generated job warning must be
+  reviewed before publishing when it lists unresolved claims.
