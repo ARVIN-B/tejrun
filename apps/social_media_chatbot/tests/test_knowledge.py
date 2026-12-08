@@ -1,13 +1,16 @@
 import asyncio
 import math
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from django.contrib.auth import get_user_model
 from django.test import SimpleTestCase, TestCase, override_settings
 
 from apps.agents.models import Agent, Chatbot
-from apps.social_media_chatbot.infrastructure.ai.autogen_chatbot import AutoGenChatbot
+from apps.social_media_chatbot.infrastructure.ai.autogen_chatbot import (
+    AutoGenChatbot,
+    ModelChainUnavailable,
+)
 from apps.social_media_chatbot.infrastructure.ai.knowledge import (
     _sources,
     retrieve_knowledge_context,
@@ -134,48 +137,13 @@ class ChatModelFallbackTests(SimpleTestCase):
         )
 
     @override_settings(
-        SOCIAL_MEDIA_CHATBOT_LLM_API_KEY="primary-key",
-        SOCIAL_MEDIA_CHATBOT_DEFAULT_MODEL="primary-model",
-        SOCIAL_MEDIA_CHATBOT_DEFAULT_BASE_URL="https://primary.example/v1",
-        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_API_KEY="fallback-key",
-        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_BASE_URL="https://fallback.example/v1",
-        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL="fallback-model",
-        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL_2="",
-        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL_3="",
-    )
-    def test_fallback_is_used_after_primary_error_or_empty_response(self):
-        for primary_agent in (
-            _FakeAgent(error=RuntimeError("simulated outage")),
-            _FakeAgent(response=""),
-        ):
-            fallback_agent = _FakeAgent(response="fallback answer")
-            with self.subTest(primary_agent=primary_agent):
-                with patch.object(
-                    AutoGenChatbot,
-                    "_create_model_client",
-                    side_effect=[_FakeClient(), _FakeClient()],
-                ), patch.object(
-                    AutoGenChatbot,
-                    "_create_agent",
-                    side_effect=[primary_agent, fallback_agent],
-                ):
-                    chatbot = AutoGenChatbot(self._chatbot_config())
-                    answer = asyncio.run(chatbot.chat("hello"))
-                    asyncio.run(chatbot.close())
-
-                self.assertEqual(answer, "fallback answer")
-                self.assertEqual(primary_agent.calls, 1)
-                self.assertEqual(fallback_agent.calls, 1)
-
-    @override_settings(
-        SOCIAL_MEDIA_CHATBOT_LLM_API_KEY="primary-key",
-        SOCIAL_MEDIA_CHATBOT_DEFAULT_MODEL="primary-model",
-        SOCIAL_MEDIA_CHATBOT_DEFAULT_BASE_URL="https://primary.example/v1",
-        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_API_KEY="fallback-key",
-        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_BASE_URL="https://openrouter.ai/api/v1",
-        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL="haiku-model",
-        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL_2="qwen-model",
-        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL_3="deepseek-model",
+        SOCIAL_MEDIA_CHATBOT_MAIN_LLM_API_KEY="main-key",
+        SOCIAL_MEDIA_CHATBOT_MAIN_LLM_BASE_URL="https://openrouter.ai/api/v1",
+        SOCIAL_MEDIA_CHATBOT_MAIN_LLM_MODELS=("haiku-model", "qwen-model", "deepseek-model"),
+        SOCIAL_MEDIA_CHATBOT_LLM_API_KEY="groq-key",
+        SOCIAL_MEDIA_CHATBOT_LLM_BASE_URL="https://api.groq.com/openai/v1",
+        SOCIAL_MEDIA_CHATBOT_LLM_MODEL="groq-model",
+        SOCIAL_MEDIA_CHATBOT_LLM_REQUEST_TIMEOUT_SECONDS=45,
     )
     @patch(
         "apps.social_media_chatbot.infrastructure.ai.autogen_chatbot.retrieve_knowledge_context",
@@ -185,14 +153,14 @@ class ChatModelFallbackTests(SimpleTestCase):
             "content": "Support: 09120000000",
         }],
     )
-    def test_ordered_fallbacks_receive_the_same_history_and_rag_prompt(
+    def test_main_chain_then_groq_receive_the_same_history_and_rag_prompt(
         self, _mock_knowledge
     ):
         agents = [
-            _FakeAgent(error=RuntimeError("primary outage")),
             _FakeAgent(error=RuntimeError("haiku unavailable")),
             _FakeAgent(error=RuntimeError("qwen unavailable")),
-            _FakeAgent(response="answer from deepseek"),
+            _FakeAgent(error=RuntimeError("deepseek unavailable")),
+            _FakeAgent(response="answer from Groq"),
         ]
         history = [SimpleNamespace(role="user", content="Earlier question")]
         with patch.object(
@@ -210,16 +178,18 @@ class ChatModelFallbackTests(SimpleTestCase):
             )
             asyncio.run(chatbot.close())
 
-        self.assertEqual(answer, "answer from deepseek")
+        self.assertEqual(answer, "answer from Groq")
         self.assertEqual(
             [call.args[0] for call in create_client.call_args_list],
-            ["primary-model", "haiku-model", "qwen-model", "deepseek-model"],
+            ["haiku-model", "qwen-model", "deepseek-model", "groq-model"],
         )
-        self.assertTrue(all(call.args[1] == "fallback-key" for call in create_client.call_args_list[1:]))
+        self.assertTrue(all(call.args[1] == "main-key" for call in create_client.call_args_list[:3]))
         self.assertTrue(all(
             call.args[2] == "https://openrouter.ai/api/v1"
-            for call in create_client.call_args_list[1:]
+            for call in create_client.call_args_list[:3]
         ))
+        self.assertEqual(create_client.call_args_list[3].args,
+                         ("groq-model", "groq-key", "https://api.groq.com/openai/v1"))
         self.assertEqual(len({agent.tasks[0] for agent in agents}), 1)
         prompt = agents[0].tasks[0]
         self.assertIn("Relevant bot-specific reference material", prompt)
@@ -228,59 +198,164 @@ class ChatModelFallbackTests(SimpleTestCase):
         self.assertTrue(prompt.endswith("User: Current question"))
 
     @override_settings(
-        SOCIAL_MEDIA_CHATBOT_LLM_API_KEY="primary-key",
-        SOCIAL_MEDIA_CHATBOT_DEFAULT_MODEL="primary-model",
-        SOCIAL_MEDIA_CHATBOT_DEFAULT_BASE_URL="https://primary.example/v1",
-        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_API_KEY="fallback-key",
-        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_BASE_URL="https://openrouter.ai/api/v1",
-        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL="haiku-model",
-        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL_2="qwen-model",
-        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL_3="deepseek-model",
+        SOCIAL_MEDIA_CHATBOT_MAIN_LLM_API_KEY="main-key",
+        SOCIAL_MEDIA_CHATBOT_MAIN_LLM_BASE_URL="https://openrouter.ai/api/v1",
+        SOCIAL_MEDIA_CHATBOT_MAIN_LLM_MODELS=("haiku-model", "qwen-model", "deepseek-model"),
+        SOCIAL_MEDIA_CHATBOT_LLM_API_KEY="groq-key",
+        SOCIAL_MEDIA_CHATBOT_LLM_BASE_URL="https://api.groq.com/openai/v1",
+        SOCIAL_MEDIA_CHATBOT_LLM_MODEL="groq-model",
+        SOCIAL_MEDIA_CHATBOT_LLM_REQUEST_TIMEOUT_SECONDS=45,
     )
-    def test_each_new_prompt_restarts_fallback_priority_at_model_one(self):
-        primary = _FakeAgent(error=RuntimeError("primary unavailable"))
-        first_fallback_first_prompt = _FakeAgent(
-            error=RuntimeError("first model unavailable on first prompt")
-        )
-        second_fallback = _FakeAgent(response="second model answer")
-        first_fallback_second_prompt = _FakeAgent(response="first model recovered")
+    def test_each_new_telegram_prompt_restarts_priority_at_first_main_model(self):
+        main_rate_limited_first_prompt = _FakeAgent(error=_RateLimitError("rate limit"))
+        second_main_first_prompt = _FakeAgent(response="second main answer")
+        main_succeeds_next_prompt = _FakeAgent(response="main recovered")
         with patch.object(
             AutoGenChatbot,
             "_create_model_client",
-            side_effect=[_FakeClient(), _FakeClient(), _FakeClient()],
+            side_effect=[_FakeClient(), _FakeClient()],
         ), patch.object(
             AutoGenChatbot,
             "_create_agent",
             side_effect=[
-                primary,
-                first_fallback_first_prompt,
-                second_fallback,
-                primary,
-                first_fallback_second_prompt,
+                main_rate_limited_first_prompt,
+                second_main_first_prompt,
+                main_succeeds_next_prompt,
             ],
         ):
             chatbot = AutoGenChatbot(self._chatbot_config())
-            first_answer = asyncio.run(chatbot.chat("first prompt"))
-            second_answer = asyncio.run(chatbot.chat("second prompt"))
+            first_answer = asyncio.run(chatbot.chat("first prompt", source="telegram"))
+            second_answer = asyncio.run(chatbot.chat("second prompt", source="telegram"))
             asyncio.run(chatbot.close())
 
-        self.assertEqual(first_answer, "second model answer")
-        self.assertEqual(second_answer, "first model recovered")
-        self.assertEqual(first_fallback_first_prompt.calls, 1)
-        self.assertEqual(first_fallback_second_prompt.calls, 1)
-        self.assertEqual(second_fallback.calls, 1)
+        self.assertEqual(first_answer, "second main answer")
+        self.assertEqual(second_answer, "main recovered")
+        self.assertEqual(main_rate_limited_first_prompt.calls, 1)
+        self.assertEqual(second_main_first_prompt.calls, 1)
+        self.assertEqual(main_succeeds_next_prompt.calls, 1)
 
     @override_settings(
-        SOCIAL_MEDIA_CHATBOT_LLM_API_KEY="",
-        SOCIAL_MEDIA_CHATBOT_DEFAULT_MODEL="",
-        SOCIAL_MEDIA_CHATBOT_DEFAULT_BASE_URL="",
-        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_API_KEY="fallback-key",
-        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_BASE_URL="https://openrouter.ai/api/v1",
-        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL="haiku-model",
-        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL_2="qwen-model",
-        SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL_3="deepseek-model",
+        SOCIAL_MEDIA_CHATBOT_MAIN_LLM_API_KEY="main-key",
+        SOCIAL_MEDIA_CHATBOT_MAIN_LLM_BASE_URL="https://openrouter.ai/api/v1",
+        SOCIAL_MEDIA_CHATBOT_MAIN_LLM_MODELS=("haiku-model", "qwen-model", "deepseek-model"),
+        SOCIAL_MEDIA_CHATBOT_LLM_API_KEY="groq-key",
+        SOCIAL_MEDIA_CHATBOT_LLM_BASE_URL="https://api.groq.com/openai/v1",
+        SOCIAL_MEDIA_CHATBOT_LLM_MODEL="groq-model",
+        SOCIAL_MEDIA_CHATBOT_LLM_REQUEST_TIMEOUT_SECONDS=45,
     )
-    def test_fallback_chain_can_run_when_primary_is_not_configured(self):
+    def test_telegram_rate_limit_moves_immediately_to_next_openrouter_model(self):
+        agents = [
+            _FakeAgent(error=_RateLimitError("provider rate limit")),
+            _FakeAgent(response="answer from qwen"),
+        ]
+        with patch.object(
+            AutoGenChatbot,
+            "_create_model_client",
+            side_effect=[_FakeClient(), _FakeClient()],
+        ) as create_client, patch.object(
+            AutoGenChatbot,
+            "_create_agent",
+            side_effect=agents,
+        ), patch(
+            "apps.social_media_chatbot.infrastructure.ai.autogen_chatbot.asyncio.sleep",
+            new=AsyncMock(),
+        ) as sleep:
+            chatbot = AutoGenChatbot(self._chatbot_config())
+            answer = asyncio.run(chatbot.chat("hello", source="telegram"))
+            asyncio.run(chatbot.close())
+
+        self.assertEqual(answer, "answer from qwen")
+        self.assertEqual(
+            [call.args[0] for call in create_client.call_args_list],
+            ["haiku-model", "qwen-model"],
+        )
+        sleep.assert_not_awaited()
+
+    @override_settings(
+        SOCIAL_MEDIA_CHATBOT_MAIN_LLM_API_KEY="main-key",
+        SOCIAL_MEDIA_CHATBOT_MAIN_LLM_BASE_URL="https://openrouter.ai/api/v1",
+        SOCIAL_MEDIA_CHATBOT_MAIN_LLM_MODELS=("haiku-model", "qwen-model", "deepseek-model"),
+        SOCIAL_MEDIA_CHATBOT_LLM_API_KEY="groq-key",
+        SOCIAL_MEDIA_CHATBOT_LLM_BASE_URL="https://api.groq.com/openai/v1",
+        SOCIAL_MEDIA_CHATBOT_LLM_MODEL="groq-model",
+        SOCIAL_MEDIA_CHATBOT_LLM_REQUEST_TIMEOUT_SECONDS=45,
+    )
+    def test_telegram_never_uses_groq_after_all_openrouter_models_are_limited(self):
+        agents = [
+            _FakeAgent(error=_RateLimitError("rate limit"))
+            for _ in range(3)
+        ]
+        with patch.object(
+            AutoGenChatbot,
+            "_create_model_client",
+            side_effect=[_FakeClient() for _ in agents],
+        ) as create_client, patch.object(
+            AutoGenChatbot,
+            "_create_agent",
+            side_effect=agents,
+        ):
+            chatbot = AutoGenChatbot(self._chatbot_config())
+            with self.assertRaises(ModelChainUnavailable):
+                asyncio.run(chatbot.chat("hello", source="telegram"))
+            asyncio.run(chatbot.close())
+
+        self.assertEqual(
+            [call.args[0] for call in create_client.call_args_list],
+            ["haiku-model", "qwen-model", "deepseek-model"],
+        )
+
+    @override_settings(
+        SOCIAL_MEDIA_CHATBOT_MAIN_LLM_API_KEY="main-key",
+        SOCIAL_MEDIA_CHATBOT_MAIN_LLM_BASE_URL="https://openrouter.ai/api/v1",
+        SOCIAL_MEDIA_CHATBOT_MAIN_LLM_MODELS=("haiku-model", "qwen-model", "deepseek-model"),
+        SOCIAL_MEDIA_CHATBOT_LLM_API_KEY="groq-key",
+        SOCIAL_MEDIA_CHATBOT_LLM_BASE_URL="https://api.groq.com/openai/v1",
+        SOCIAL_MEDIA_CHATBOT_LLM_MODEL="groq-model",
+        SOCIAL_MEDIA_CHATBOT_LLM_REQUEST_TIMEOUT_SECONDS=45,
+    )
+    def test_telegram_non_rate_error_retries_ten_times_at_30_seconds_then_falls_through(self):
+        first_model_attempts = [
+            _FakeAgent(error=RuntimeError("temporary provider error"))
+            for _ in range(11)
+        ]
+        second_model = _FakeAgent(response="answer from qwen")
+        with patch.object(
+            AutoGenChatbot,
+            "_create_model_client",
+            side_effect=[_FakeClient(), _FakeClient()],
+        ) as create_client, patch.object(
+            AutoGenChatbot,
+            "_create_agent",
+            side_effect=[*first_model_attempts, second_model],
+        ), patch(
+            "apps.social_media_chatbot.infrastructure.ai.autogen_chatbot.asyncio.sleep",
+            new=AsyncMock(),
+        ) as sleep:
+            chatbot = AutoGenChatbot(self._chatbot_config())
+            answer = asyncio.run(chatbot.chat("hello", source="telegram"))
+            asyncio.run(chatbot.close())
+
+        self.assertEqual(answer, "answer from qwen")
+        self.assertEqual(sleep.await_count, 10)
+        self.assertEqual(
+            [entry.args[0] for entry in sleep.await_args_list],
+            [30] * 10,
+        )
+        self.assertEqual(
+            [call.args[0] for call in create_client.call_args_list],
+            ["haiku-model", "qwen-model"],
+        )
+
+    @override_settings(
+        SOCIAL_MEDIA_CHATBOT_MAIN_LLM_API_KEY="",
+        SOCIAL_MEDIA_CHATBOT_MAIN_LLM_BASE_URL="",
+        SOCIAL_MEDIA_CHATBOT_MAIN_LLM_MODELS=(),
+        SOCIAL_MEDIA_CHATBOT_LLM_API_KEY="groq-key",
+        SOCIAL_MEDIA_CHATBOT_LLM_BASE_URL="https://api.groq.com/openai/v1",
+        SOCIAL_MEDIA_CHATBOT_LLM_MODEL="groq-model",
+        SOCIAL_MEDIA_CHATBOT_LLM_REQUEST_TIMEOUT_SECONDS=45,
+    )
+    def test_groq_can_run_when_main_chain_is_not_configured(self):
         fallback = _FakeAgent(response="fallback only answer")
         with patch.object(
             AutoGenChatbot,
@@ -297,13 +372,67 @@ class ChatModelFallbackTests(SimpleTestCase):
 
         self.assertEqual(answer, "fallback only answer")
         create_client.assert_called_once_with(
-            "haiku-model", "fallback-key", "https://openrouter.ai/api/v1"
+            "groq-model", "groq-key", "https://api.groq.com/openai/v1"
         )
+
+    @override_settings(
+        SOCIAL_MEDIA_CHATBOT_MAIN_LLM_API_KEY="main-key",
+        SOCIAL_MEDIA_CHATBOT_MAIN_LLM_BASE_URL="https://openrouter.ai/api/v1",
+        SOCIAL_MEDIA_CHATBOT_MAIN_LLM_MODELS=("haiku-model",),
+        SOCIAL_MEDIA_CHATBOT_LLM_API_KEY="groq-key",
+        SOCIAL_MEDIA_CHATBOT_LLM_BASE_URL="https://api.groq.com/openai/v1",
+        SOCIAL_MEDIA_CHATBOT_LLM_MODEL="groq-model",
+        SOCIAL_MEDIA_CHATBOT_LLM_REQUEST_TIMEOUT_SECONDS=45,
+    )
+    def test_legacy_website_fetch_error_does_not_block_chat_answer(self):
+        config = self._chatbot_config()
+        config.website_url = "https://unavailable.example"
+        with patch(
+            "apps.social_media_chatbot.infrastructure.ai.autogen_chatbot.fetch_website_context",
+            side_effect=RuntimeError("crawl service unavailable"),
+        ), patch.object(
+            AutoGenChatbot,
+            "_create_model_client",
+            return_value=_FakeClient(),
+        ), patch.object(
+            AutoGenChatbot,
+            "_create_agent",
+            return_value=_FakeAgent(response="answer without legacy context"),
+        ):
+            chatbot = AutoGenChatbot(config)
+            answer = asyncio.run(chatbot.chat("hello"))
+            asyncio.run(chatbot.close())
+        self.assertEqual(answer, "answer without legacy context")
+
+    @override_settings(
+        SOCIAL_MEDIA_CHATBOT_MAIN_LLM_API_KEY="main-key",
+        SOCIAL_MEDIA_CHATBOT_MAIN_LLM_BASE_URL="https://openrouter.ai/api/v1",
+        SOCIAL_MEDIA_CHATBOT_MAIN_LLM_MODELS=("haiku-model", "qwen-model", "deepseek-model"),
+        SOCIAL_MEDIA_CHATBOT_LLM_API_KEY="groq-key",
+        SOCIAL_MEDIA_CHATBOT_LLM_BASE_URL="https://api.groq.com/openai/v1",
+        SOCIAL_MEDIA_CHATBOT_LLM_MODEL="groq-model",
+        SOCIAL_MEDIA_CHATBOT_LLM_REQUEST_TIMEOUT_SECONDS=45,
+    )
+    def test_failing_full_chain_raises_retryable_provider_error(self):
+        agents = [_FakeAgent(error=RuntimeError("unavailable")) for _ in range(4)]
+        with patch.object(
+            AutoGenChatbot,
+            "_create_model_client",
+            side_effect=[_FakeClient() for _ in agents],
+        ), patch.object(AutoGenChatbot, "_create_agent", side_effect=agents):
+            chatbot = AutoGenChatbot(self._chatbot_config())
+            with self.assertRaises(ModelChainUnavailable):
+                asyncio.run(chatbot.chat("hello"))
+            asyncio.run(chatbot.close())
 
 
 class _FakeClient:
     async def close(self):
         pass
+
+
+class _RateLimitError(RuntimeError):
+    status_code = 429
 
 
 class _FakeAgent:

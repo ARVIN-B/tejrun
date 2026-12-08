@@ -6,6 +6,10 @@ from autogen_ext.models.openai import OpenAIChatCompletionClient
 from django.conf import settings
 from django.core.exceptions import ImproperlyConfigured
 
+from apps.social_media_chatbot.application.retry_policy import (
+    TELEGRAM_MODEL_RETRIES,
+    TELEGRAM_MODEL_RETRY_DELAY_SECONDS,
+)
 from apps.social_media_chatbot.infrastructure.ai.knowledge import retrieve_knowledge_context
 from apps.social_media_chatbot.infrastructure.ai.context_loader import fetch_website_context
 
@@ -16,37 +20,52 @@ logger = logging.getLogger(__name__)
 class AutoGenChatbot:
     def __init__(self, chatbot_config):
         self.chatbot_config = chatbot_config
-        self.primary_configured = all((
-            settings.SOCIAL_MEDIA_CHATBOT_LLM_API_KEY,
-            settings.SOCIAL_MEDIA_CHATBOT_DEFAULT_MODEL,
-            settings.SOCIAL_MEDIA_CHATBOT_DEFAULT_BASE_URL,
-        ))
-        self.fallback_models = self._configured_fallback_models()
-        if not self.primary_configured and not self.fallback_models:
+        self.main_models = self._configured_main_models()
+        self.last_resort_model = self._configured_last_resort_model()
+        if (
+            getattr(chatbot_config, "social_media", None) == "telegram"
+            and not self.main_models
+        ):
             raise ImproperlyConfigured(
-                "Configure the primary social chatbot LLM or the fallback "
-                "LLM API key, base URL, and at least one fallback model."
+                "Telegram chatbots require the configured OpenRouter main-model chain."
+            )
+        if not self.main_models and not self.last_resort_model:
+            raise ImproperlyConfigured(
+                "Configure the main social chatbot LLM chain or its final Groq fallback."
             )
         self.system_message = self._system_message()
-        self.model_client = None
-        self.fallback_model_clients = {}
+        self.model_clients = {}
 
     @staticmethod
-    def _configured_fallback_models() -> tuple[str, ...]:
+    def _configured_main_models() -> tuple[tuple[str, str, str], ...]:
         if not (
-            settings.SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_API_KEY
-            and settings.SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_BASE_URL
+            settings.SOCIAL_MEDIA_CHATBOT_MAIN_LLM_API_KEY
+            and settings.SOCIAL_MEDIA_CHATBOT_MAIN_LLM_BASE_URL
         ):
             return ()
 
-        configured = (
-            settings.SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL,
-            getattr(settings, "SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL_2", ""),
-            getattr(settings, "SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL_3", ""),
+        return tuple(
+            (
+                model,
+                settings.SOCIAL_MEDIA_CHATBOT_MAIN_LLM_API_KEY,
+                settings.SOCIAL_MEDIA_CHATBOT_MAIN_LLM_BASE_URL,
+            )
+            for model in settings.SOCIAL_MEDIA_CHATBOT_MAIN_LLM_MODELS
         )
-        # Preserve priority order while avoiding duplicate calls if env values
-        # accidentally point at the same model.
-        return tuple(dict.fromkeys(model.strip() for model in configured if model.strip()))
+
+    @staticmethod
+    def _configured_last_resort_model() -> tuple[str, str, str] | None:
+        if not all((
+            settings.SOCIAL_MEDIA_CHATBOT_LLM_API_KEY,
+            settings.SOCIAL_MEDIA_CHATBOT_LLM_BASE_URL,
+            settings.SOCIAL_MEDIA_CHATBOT_LLM_MODEL,
+        )):
+            return None
+        return (
+            settings.SOCIAL_MEDIA_CHATBOT_LLM_MODEL,
+            settings.SOCIAL_MEDIA_CHATBOT_LLM_API_KEY,
+            settings.SOCIAL_MEDIA_CHATBOT_LLM_BASE_URL,
+        )
 
     @staticmethod
     def _create_model_client(model: str, api_key: str, base_url: str):
@@ -54,6 +73,8 @@ class AutoGenChatbot:
             model=model,
             api_key=api_key,
             base_url=base_url,
+            timeout=settings.SOCIAL_MEDIA_CHATBOT_LLM_REQUEST_TIMEOUT_SECONDS,
+            max_retries=0,
             model_info={
                 "vision": False,
                 "function_calling": False,
@@ -70,28 +91,15 @@ class AutoGenChatbot:
             system_message=self.system_message,
         )
 
-    def _get_primary_agent(self):
-        if self.model_client is None:
-            self.model_client = self._create_model_client(
-                settings.SOCIAL_MEDIA_CHATBOT_DEFAULT_MODEL,
-                settings.SOCIAL_MEDIA_CHATBOT_LLM_API_KEY,
-                settings.SOCIAL_MEDIA_CHATBOT_DEFAULT_BASE_URL,
-            )
-        # AutoGen agents retain in-memory turn state. Recreate them per prompt
-        # so persisted chat history and this prompt's RAG are the only context.
-        return self._create_agent(self.model_client)
-
-    def _get_fallback_agent(self, model: str):
-        client = self.fallback_model_clients.get(model)
+    def _get_agent(self, model_config: tuple[str, str, str]):
+        model, api_key, base_url = model_config
+        cache_key = (model, api_key, base_url)
+        client = self.model_clients.get(cache_key)
         if client is None:
-            client = self._create_model_client(
-                model,
-                settings.SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_API_KEY,
-                settings.SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_BASE_URL,
-            )
-            self.fallback_model_clients[model] = client
-        # Keep each model attempt isolated and rebuild context from this bot's
-        # persisted conversation and active knowledge revision on every prompt.
+            client = self._create_model_client(model, api_key, base_url)
+            self.model_clients[cache_key] = client
+        # Rebuild the agent for every attempt so conversation state comes only
+        # from this bot's persisted history and bot-specific RAG context.
         return self._create_agent(client)
 
     @staticmethod
@@ -131,15 +139,25 @@ class AutoGenChatbot:
         self,
         message: str,
         history=None,
+        source: str | None = None,
     ) -> str:
         prompt_parts = []
 
         # Keep pre-migration bots working until their owner runs the new site refresh.
         if self.chatbot_config.website_url and not self.chatbot_config.knowledge_revision:
-            website_context = await asyncio.to_thread(
-                fetch_website_context,
-                self.chatbot_config.website_url,
-            )
+            try:
+                website_context = await asyncio.to_thread(
+                    fetch_website_context,
+                    self.chatbot_config.website_url,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Legacy website context retrieval failed for chatbot id=%s (%s); "
+                    "continuing without it",
+                    self.chatbot_config.pk,
+                    type(exc).__name__,
+                )
+                website_context = ""
             if website_context:
                 prompt_parts.append(
                     "Legacy website reference (refresh this bot to build its persistent RAG index):\n"
@@ -187,51 +205,111 @@ class AutoGenChatbot:
 
         prompt = "\n".join(prompt_parts)
 
+        is_telegram = source == "telegram"
+        model_chain = [(model_config, "main") for model_config in self.main_models]
+        if self.last_resort_model and not is_telegram:
+            model_chain.append((self.last_resort_model, "last_resort"))
+
         last_error = None
-        if self.primary_configured:
-            try:
-                return self._response_text(
-                    await self._get_primary_agent().run(task=prompt)
-                )
-            except Exception as exc:
-                last_error = exc
-                logger.warning(
-                    "Primary LLM failed for chatbot id=%s (%s); trying fallback chain",
-                    self.chatbot_config.pk,
-                    type(exc).__name__,
-                )
+        for model_config, tier in model_chain:
+            model = model_config[0]
+            retries = TELEGRAM_MODEL_RETRIES if is_telegram else 0
+            for attempt in range(retries + 1):
+                try:
+                    return self._response_text(
+                        await self._get_agent(model_config).run(task=prompt)
+                    )
+                except Exception as exc:
+                    last_error = exc
+                    if not is_telegram:
+                        break
+                    if self._is_rate_limit_error(exc):
+                        logger.warning(
+                            "Telegram model %s hit a rate limit for chatbot id=%s; "
+                            "moving to the next model",
+                            model,
+                            self.chatbot_config.pk,
+                        )
+                        break
+                    if attempt >= retries:
+                        logger.warning(
+                            "Telegram model %s failed after %s attempts for chatbot id=%s; "
+                            "moving to the next model (%s)",
+                            model,
+                            retries + 1,
+                            self.chatbot_config.pk,
+                            type(exc).__name__,
+                        )
+                        break
+                    logger.warning(
+                        "Telegram model %s failed for chatbot id=%s (%s); retry %s/%s "
+                        "in %s seconds",
+                        model,
+                        self.chatbot_config.pk,
+                        type(exc).__name__,
+                        attempt + 1,
+                        retries,
+                        TELEGRAM_MODEL_RETRY_DELAY_SECONDS,
+                    )
+                    await asyncio.sleep(TELEGRAM_MODEL_RETRY_DELAY_SECONDS)
 
-        for model in self.fallback_models:
-            try:
-                response = self._response_text(
-                    await self._get_fallback_agent(model).run(task=prompt)
-                )
-                logger.info(
-                    "Fallback LLM model %s succeeded for chatbot id=%s",
+            if not is_telegram:
+                logger.warning(
+                    "Social chatbot %s model %s failed for chatbot id=%s (%s)",
+                    tier,
                     model,
                     self.chatbot_config.pk,
+                    type(last_error).__name__ if last_error else "unknown",
                 )
-                return response
-            except Exception as exc:
-                last_error = exc
-                logger.warning(
-                    "Fallback LLM model %s failed for chatbot id=%s (%s)",
-                    model,
-                    self.chatbot_config.pk,
-                    type(exc).__name__,
-                )
-
         if last_error is not None:
-            raise last_error
+            raise ModelChainUnavailable(
+                f"All {len(model_chain)} configured social chatbot models failed."
+            ) from last_error
         raise ImproperlyConfigured(
             "No social chatbot LLM is configured for this request."
         )
 
-    async def close(self):
-        clients = [self.model_client, *self.fallback_model_clients.values()]
-        for client in clients:
-            if client is None:
+    @staticmethod
+    def _is_rate_limit_error(exc: BaseException) -> bool:
+        pending = [exc]
+        inspected: set[int] = set()
+        while pending:
+            current = pending.pop()
+            if id(current) in inspected:
                 continue
+            inspected.add(id(current))
+
+            if getattr(current, "status_code", None) == 429:
+                return True
+            response = getattr(current, "response", None)
+            if getattr(response, "status_code", None) == 429:
+                return True
+
+            body = getattr(current, "body", None)
+            if isinstance(body, dict):
+                error = body.get("error")
+                if isinstance(error, dict):
+                    code = str(error.get("code") or error.get("type") or "").casefold()
+                    if "rate_limit" in code or "too_many_requests" in code:
+                        return True
+
+            error_code = str(getattr(current, "code", "")).casefold()
+            if "rate_limit" in error_code or "too_many_requests" in error_code:
+                return True
+
+            if isinstance(current, BaseExceptionGroup):
+                pending.extend(current.exceptions)
+            cause = getattr(current, "__cause__", None)
+            context = getattr(current, "__context__", None)
+            if cause is not None:
+                pending.append(cause)
+            if context is not None:
+                pending.append(context)
+
+        return False
+
+    async def close(self):
+        for client in self.model_clients.values():
             try:
                 await client.close()
             except Exception as exc:
@@ -239,3 +317,7 @@ class AutoGenChatbot:
                     "Could not close social chatbot LLM client (%s)",
                     type(exc).__name__,
                 )
+
+
+class ModelChainUnavailable(RuntimeError):
+    """Raised after every configured provider/model failed one full cycle."""

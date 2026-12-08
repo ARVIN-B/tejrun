@@ -107,17 +107,33 @@ swap. Knowledge chunks remain isolated by chatbot ID and active knowledge
 revision. `SOCIAL_MEDIA_CHATBOT_MAX_RAG_CHUNKS` defaults to 5000; publication
 fails atomically if a site's content exceeds that limit.
 
-If the primary chat model errors during setup or generation, or returns an
-empty answer, the social chatbot tries the fallback models in this order:
-`SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_MODEL`, `_MODEL_2`, then `_MODEL_3`. All use
-the separately configured `SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_API_KEY` and
-`SOCIAL_MEDIA_CHATBOT_FALLBACK_LLM_BASE_URL`. Each attempt receives the same
-prompt, persisted conversation history, and bot-specific RAG context. A new
-user message starts the chain again at `_MODEL`; AutoGen agents are recreated
-per prompt so switching providers does not lose or mix conversation state.
-Keep the key and URL in the ignored, mode-600 `.env.social_media_chatbot`
-file; never print or commit the key. Restart Django and the `social_chatbot`
-worker after changing these values.
+Chat generation always tries the configured OpenRouter models in this exact
+order: `SOCIAL_MEDIA_CHATBOT_MAIN_LLM_MODEL`, `_MODEL_2`, then `_MODEL_3`.
+All three use `SOCIAL_MEDIA_CHATBOT_MAIN_LLM_API_KEY` and
+`SOCIAL_MEDIA_CHATBOT_MAIN_LLM_BASE_URL`. Only after all three fail does it try
+the final Groq model configured by `SOCIAL_MEDIA_CHATBOT_LLM_MODEL`,
+`SOCIAL_MEDIA_CHATBOT_LLM_API_KEY`, and `SOCIAL_MEDIA_CHATBOT_LLM_BASE_URL`.
+Telegram uses only the OpenRouter main-model chain and never calls the Groq
+last-resort model. Each Telegram message starts at `_MODEL`; a rate-limit
+response advances immediately to the next configured OpenRouter model. Other
+provider errors, including empty responses, retry the same model ten more times
+with a 30-second pause between attempts, then advance. After the last main
+model, a failed cycle is retried from `_MODEL` with bounded exponential delay.
+Each attempt receives the same prompt, conversation history and bot-specific
+RAG context. Provider requests have a finite timeout and the SDK does not hide
+extra retries inside an attempt.
+
+Other channels keep the general main-model then final-Groq chain. If that full
+chain fails, API and Telegram calls retry from the first main model; WhatsApp
+schedules an unlimited Celery retry so the worker can serve other messages
+meanwhile. Telegram does not send a generic failure reply: it keeps retrying
+transient processing errors, sends malformed HTML as plain text, and splits
+long answers to fit Telegram's message limit. WhatsApp keeps the event pending
+while its unlimited Celery retry is scheduled.
+
+Keep both provider keys in the ignored, mode-600 `.env.social_media_chatbot`
+file; never print or commit them. After changing these values, restart Django,
+the `social_chatbot` worker, and the Telegram supervisor.
 
 Keep the model runtime in `/opt/tejrun-embeddings/.venv`, separate from the
 shared Django environment used by other apps. Install

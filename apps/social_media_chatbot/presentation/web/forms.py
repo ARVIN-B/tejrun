@@ -88,12 +88,19 @@ class ChatbotForm(forms.ModelForm):
                 self.add_error(None, "کلید سراسری Evolution باید در env اختصاصی سرور تنظیم شود.")
             if not settings.SOCIAL_MEDIA_CHATBOT_PUBLIC_BASE_URL:
                 self.add_error(None, "آدرس عمومی HTTPS برای webhook باید در env اختصاصی تنظیم شود.")
-        if not all((
-            settings.SOCIAL_MEDIA_CHATBOT_LLM_API_KEY,
-            settings.SOCIAL_MEDIA_CHATBOT_DEFAULT_MODEL,
-            settings.SOCIAL_MEDIA_CHATBOT_DEFAULT_BASE_URL,
-        )):
-            self.add_error(None, "تنظیمات مدل هوش مصنوعی باید در فایل env اختصاصی Social Chatbot کامل شود.")
+        if platform == "telegram" and not settings.SOCIAL_MEDIA_CHATBOT_MAIN_LLM_CONFIGURED:
+            self.add_error(
+                None,
+                "برای بات تلگرام، زنجیرهٔ مدل‌های اصلی OpenRouter باید کامل باشد.",
+            )
+        elif not (
+            settings.SOCIAL_MEDIA_CHATBOT_MAIN_LLM_CONFIGURED
+            or settings.SOCIAL_MEDIA_CHATBOT_LLM_FALLBACK_CONFIGURED
+        ):
+            self.add_error(
+                None,
+                "حداقل یک زنجیرهٔ مدل اصلی یا مدل پشتیبان نهایی باید در env اختصاصی تنظیم شود.",
+            )
         if cleaned.get("website_url") and not all((
             settings.SOCIAL_MEDIA_CHATBOT_BUSINESS_DISCOVERY_BASE_URL,
             settings.SOCIAL_MEDIA_CHATBOT_BUSINESS_DISCOVERY_API_KEY,

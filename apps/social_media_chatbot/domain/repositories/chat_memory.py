@@ -27,10 +27,10 @@ class ChatMemoryRepository(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    async def save_message(
+    async def save_exchange(
         self,
         conversation,
-        role: str,
-        content: str,
+        user_message: str,
+        assistant_message: str,
     ):
         raise NotImplementedError

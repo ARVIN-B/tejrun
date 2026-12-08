@@ -9,6 +9,7 @@ from django.db import transaction
 
 from apps.agents.models import Chatbot as ChatbotConfig
 from apps.social_media_chatbot.application.use_cases.chat import ChatUseCase
+from apps.social_media_chatbot.application.retry_policy import retry_delay
 from apps.social_media_chatbot.infrastructure.ai.autogen_chatbot import AutoGenChatbot
 from apps.social_media_chatbot.infrastructure.persistence.models import InboundMessageEvent
 from apps.social_media_chatbot.infrastructure.persistence.repositories.django_chat_memory import (
@@ -31,12 +32,14 @@ logger = logging.getLogger(__name__)
 @shared_task(
     bind=True,
     name="social_media_chatbot.process_evolution_message",
-    max_retries=3,
-    default_retry_delay=20,
+    max_retries=None,
+    default_retry_delay=5,
     acks_late=True,
     reject_on_worker_lost=True,
 )
 def process_evolution_message(self, event_id: int):
+    delivery_info = getattr(self.request, "delivery_info", None) or {}
+    redelivered = bool(delivery_info.get("redelivered"))
     with transaction.atomic():
         event = (
             InboundMessageEvent.objects.select_for_update()
@@ -53,7 +56,11 @@ def process_evolution_message(self, event_id: int):
             event.last_error = "chatbot_inactive"
             event.save(update_fields=["status", "last_error", "updated_at"])
             return
-        if event.status == InboundMessageEvent.STATUS_PROCESSING and not event.is_stale():
+        if (
+            event.status == InboundMessageEvent.STATUS_PROCESSING
+            and not event.is_stale()
+            and not redelivered
+        ):
             return
         event.status = InboundMessageEvent.STATUS_PROCESSING
         event.last_error = ""
@@ -69,6 +76,7 @@ def process_evolution_message(self, event_id: int):
                     bot_id=str(event.chatbot_id),
                     external_id=event.sender_id,
                     message=event.message,
+                    retry_provider_failures=False,
                 )
                 event.save(update_fields=["response", "updated_at"])
             finally:
@@ -91,10 +99,18 @@ def process_evolution_message(self, event_id: int):
         )
     except Exception as exc:
         InboundMessageEvent.objects.filter(pk=event.pk).update(
-            status=InboundMessageEvent.STATUS_FAILED,
+            status=InboundMessageEvent.STATUS_PENDING,
             last_error=type(exc).__name__[:255],
         )
-        raise self.retry(exc=exc, countdown=self.default_retry_delay)
+        delay = retry_delay(self.request.retries)
+        logger.warning(
+            "WhatsApp message event id=%s failed (%s); retrying in %.1f seconds (attempt=%s)",
+            event.pk,
+            type(exc).__name__,
+            delay,
+            self.request.retries + 1,
+        )
+        raise self.retry(exc=exc, countdown=delay)
 
 
 def _set_knowledge_failed(chatbot_id: int, generation: int, error_code: str) -> None:

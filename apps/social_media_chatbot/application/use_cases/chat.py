@@ -1,6 +1,11 @@
-from apps.social_media_chatbot.infrastructure.ai.autogen_chatbot import (
-    AutoGenChatbot,
-)
+import asyncio
+import logging
+
+from apps.social_media_chatbot.application.retry_policy import retry_delay
+from apps.social_media_chatbot.infrastructure.ai.autogen_chatbot import ModelChainUnavailable
+
+
+logger = logging.getLogger(__name__)
 
 
 class ChatUseCase:
@@ -19,6 +24,7 @@ class ChatUseCase:
         external_id: str,
         message: str,
         bot_id: str | None = None,
+        retry_provider_failures: bool = True,
     ):
         # 1. Find or create user
         user = await self.memory_repository.get_or_create_user(
@@ -37,23 +43,35 @@ class ChatUseCase:
         )
 
         # 4. Send history + current message to AI
-        response = await self.chatbot.chat(
-            message=message,
-            history=history,
-        )
+        failed_attempt = 0
+        while True:
+            try:
+                response = await self.chatbot.chat(
+                    message=message,
+                    history=history,
+                    **({"source": source} if source == "telegram" else {}),
+                )
+                break
+            except ModelChainUnavailable:
+                if not retry_provider_failures:
+                    raise
+                delay = retry_delay(failed_attempt)
+                failed_attempt += 1
+                logger.warning(
+                    "All social chatbot models failed for bot_id=%s; retrying "
+                    "the priority chain in %.1f seconds (round=%s)",
+                    bot_id,
+                    delay,
+                    failed_attempt,
+                )
+                await asyncio.sleep(delay)
 
-        # 5. Save user's message
-        await self.memory_repository.save_message(
+        # Save the user/assistant pair atomically so a transient database
+        # failure cannot leave half an exchange in the next prompt's history.
+        await self.memory_repository.save_exchange(
             conversation=conversation,
-            role="user",
-            content=message,
-        )
-
-        # 6. Save AI response
-        await self.memory_repository.save_message(
-            conversation=conversation,
-            role="assistant",
-            content=response,
+            user_message=message,
+            assistant_message=response,
         )
 
         return response

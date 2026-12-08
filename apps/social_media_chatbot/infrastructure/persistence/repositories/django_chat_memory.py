@@ -1,4 +1,5 @@
 from asgiref.sync import sync_to_async
+from django.db import transaction
 
 from apps.social_media_chatbot.domain.repositories.chat_memory import (
     ChatMemoryRepository,
@@ -57,14 +58,20 @@ class DjangoChatMemoryRepository(ChatMemoryRepository):
         return messages
 
     @sync_to_async
-    def save_message(
+    def save_exchange(
         self,
         conversation,
-        role: str,
-        content: str,
+        user_message: str,
+        assistant_message: str,
     ):
-        return Message.objects.create(
-            conversation=conversation,
-            role=role,
-            content=content,
-        )
+        with transaction.atomic():
+            Message.objects.create(
+                conversation=conversation,
+                role=Message.ROLE_USER,
+                content=user_message,
+            )
+            Message.objects.create(
+                conversation=conversation,
+                role=Message.ROLE_ASSISTANT,
+                content=assistant_message,
+            )
