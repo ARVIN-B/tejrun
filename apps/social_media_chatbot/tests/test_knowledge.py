@@ -160,13 +160,14 @@ class ChatModelFallbackTests(SimpleTestCase):
             _FakeAgent(error=RuntimeError("haiku unavailable")),
             _FakeAgent(error=RuntimeError("qwen unavailable")),
             _FakeAgent(error=RuntimeError("deepseek unavailable")),
-            _FakeAgent(response="answer from Groq"),
+            _FakeAgent(response="draft from Groq"),
+            _FakeAgent(response="reviewed answer from Groq"),
         ]
         history = [SimpleNamespace(role="user", content="Earlier question")]
         with patch.object(
             AutoGenChatbot,
             "_create_model_client",
-            side_effect=[_FakeClient() for _ in agents],
+            side_effect=[_FakeClient() for _ in range(4)],
         ) as create_client, patch.object(
             AutoGenChatbot,
             "_create_agent",
@@ -178,7 +179,7 @@ class ChatModelFallbackTests(SimpleTestCase):
             )
             asyncio.run(chatbot.close())
 
-        self.assertEqual(answer, "answer from Groq")
+        self.assertEqual(answer, "reviewed answer from Groq")
         self.assertEqual(
             [call.args[0] for call in create_client.call_args_list],
             ["haiku-model", "qwen-model", "deepseek-model", "groq-model"],
@@ -190,12 +191,15 @@ class ChatModelFallbackTests(SimpleTestCase):
         ))
         self.assertEqual(create_client.call_args_list[3].args,
                          ("groq-model", "groq-key", "https://api.groq.com/openai/v1"))
-        self.assertEqual(len({agent.tasks[0] for agent in agents}), 1)
-        prompt = agents[0].tasks[0]
-        self.assertIn("Relevant bot-specific reference material", prompt)
-        self.assertIn("Support: 09120000000", prompt)
-        self.assertIn("Earlier question", prompt)
-        self.assertTrue(prompt.endswith("User: Current question"))
+        answer_prompt = agents[0].tasks[0]
+        self.assertIn('"reference_material"', answer_prompt)
+        self.assertIn("Support: 09120000000", answer_prompt)
+        self.assertIn("Earlier question", answer_prompt)
+        self.assertIn("Current question", answer_prompt)
+        review_prompt = agents[4].tasks[0]
+        self.assertIn('"draft_response":"draft from Groq"', review_prompt)
+        self.assertIn("Current question", review_prompt)
+        self.assertIn("Support: 09120000000", review_prompt)
 
     @override_settings(
         SOCIAL_MEDIA_CHATBOT_MAIN_LLM_API_KEY="main-key",
@@ -208,8 +212,10 @@ class ChatModelFallbackTests(SimpleTestCase):
     )
     def test_each_new_telegram_prompt_restarts_priority_at_first_main_model(self):
         main_rate_limited_first_prompt = _FakeAgent(error=_RateLimitError("rate limit"))
-        second_main_first_prompt = _FakeAgent(response="second main answer")
-        main_succeeds_next_prompt = _FakeAgent(response="main recovered")
+        second_main_first_prompt = _FakeAgent(response="draft from second main")
+        second_main_review = _FakeAgent(response="second main answer")
+        main_succeeds_next_prompt = _FakeAgent(response="draft from main")
+        main_review_next_prompt = _FakeAgent(response="main recovered")
         with patch.object(
             AutoGenChatbot,
             "_create_model_client",
@@ -220,7 +226,9 @@ class ChatModelFallbackTests(SimpleTestCase):
             side_effect=[
                 main_rate_limited_first_prompt,
                 second_main_first_prompt,
+                second_main_review,
                 main_succeeds_next_prompt,
+                main_review_next_prompt,
             ],
         ):
             chatbot = AutoGenChatbot(self._chatbot_config())
@@ -232,7 +240,9 @@ class ChatModelFallbackTests(SimpleTestCase):
         self.assertEqual(second_answer, "main recovered")
         self.assertEqual(main_rate_limited_first_prompt.calls, 1)
         self.assertEqual(second_main_first_prompt.calls, 1)
+        self.assertEqual(second_main_review.calls, 1)
         self.assertEqual(main_succeeds_next_prompt.calls, 1)
+        self.assertEqual(main_review_next_prompt.calls, 1)
 
     @override_settings(
         SOCIAL_MEDIA_CHATBOT_MAIN_LLM_API_KEY="main-key",
@@ -246,6 +256,7 @@ class ChatModelFallbackTests(SimpleTestCase):
     def test_telegram_rate_limit_moves_immediately_to_next_openrouter_model(self):
         agents = [
             _FakeAgent(error=_RateLimitError("provider rate limit")),
+            _FakeAgent(response="draft from qwen"),
             _FakeAgent(response="answer from qwen"),
         ]
         with patch.object(
@@ -269,6 +280,8 @@ class ChatModelFallbackTests(SimpleTestCase):
             [call.args[0] for call in create_client.call_args_list],
             ["haiku-model", "qwen-model"],
         )
+        self.assertEqual(agents[1].calls, 1)
+        self.assertEqual(agents[2].calls, 1)
         sleep.assert_not_awaited()
 
     @override_settings(
@@ -319,6 +332,7 @@ class ChatModelFallbackTests(SimpleTestCase):
             for _ in range(11)
         ]
         second_model = _FakeAgent(response="answer from qwen")
+        second_model_review = _FakeAgent(response="reviewed answer from qwen")
         with patch.object(
             AutoGenChatbot,
             "_create_model_client",
@@ -326,7 +340,7 @@ class ChatModelFallbackTests(SimpleTestCase):
         ) as create_client, patch.object(
             AutoGenChatbot,
             "_create_agent",
-            side_effect=[*first_model_attempts, second_model],
+            side_effect=[*first_model_attempts, second_model, second_model_review],
         ), patch(
             "apps.social_media_chatbot.infrastructure.ai.autogen_chatbot.asyncio.sleep",
             new=AsyncMock(),
@@ -335,7 +349,7 @@ class ChatModelFallbackTests(SimpleTestCase):
             answer = asyncio.run(chatbot.chat("hello", source="telegram"))
             asyncio.run(chatbot.close())
 
-        self.assertEqual(answer, "answer from qwen")
+        self.assertEqual(answer, "reviewed answer from qwen")
         self.assertEqual(sleep.await_count, 10)
         self.assertEqual(
             [entry.args[0] for entry in sleep.await_args_list],
@@ -344,6 +358,93 @@ class ChatModelFallbackTests(SimpleTestCase):
         self.assertEqual(
             [call.args[0] for call in create_client.call_args_list],
             ["haiku-model", "qwen-model"],
+        )
+
+    @override_settings(
+        SOCIAL_MEDIA_CHATBOT_MAIN_LLM_API_KEY="main-key",
+        SOCIAL_MEDIA_CHATBOT_MAIN_LLM_BASE_URL="https://openrouter.ai/api/v1",
+        SOCIAL_MEDIA_CHATBOT_MAIN_LLM_MODELS=("haiku-model", "qwen-model"),
+        SOCIAL_MEDIA_CHATBOT_LLM_API_KEY="groq-key",
+        SOCIAL_MEDIA_CHATBOT_LLM_BASE_URL="https://api.groq.com/openai/v1",
+        SOCIAL_MEDIA_CHATBOT_LLM_MODEL="groq-model",
+        SOCIAL_MEDIA_CHATBOT_LLM_REQUEST_TIMEOUT_SECONDS=45,
+    )
+    def test_telegram_retries_only_the_review_stage_when_a_draft_is_available(self):
+        draft = _FakeAgent(response="Draft phone: 09120000000")
+        failed_review = _FakeAgent(error=RuntimeError("temporary review error"))
+        final_review = _FakeAgent(response="Phone: 0912 000 0000")
+        with patch.object(
+            AutoGenChatbot,
+            "_create_model_client",
+            return_value=_FakeClient(),
+        ) as create_client, patch.object(
+            AutoGenChatbot,
+            "_create_agent",
+            side_effect=[draft, failed_review, final_review],
+        ), patch(
+            "apps.social_media_chatbot.infrastructure.ai.autogen_chatbot.asyncio.sleep",
+            new=AsyncMock(),
+        ) as sleep:
+            chatbot = AutoGenChatbot(self._chatbot_config())
+            answer = asyncio.run(chatbot.chat("phone?", source="telegram"))
+            asyncio.run(chatbot.close())
+
+        self.assertEqual(answer, "Phone: 0912 000 0000")
+        self.assertEqual(draft.calls, 1)
+        self.assertIn("Draft phone: 09120000000", failed_review.tasks[0])
+        self.assertIn("Draft phone: 09120000000", final_review.tasks[0])
+        self.assertEqual(sleep.await_args_list[0].args, (30,))
+        create_client.assert_called_once_with(
+            "haiku-model", "main-key", "https://openrouter.ai/api/v1"
+        )
+
+    @override_settings(
+        SOCIAL_MEDIA_CHATBOT_MAIN_LLM_API_KEY="main-key",
+        SOCIAL_MEDIA_CHATBOT_MAIN_LLM_BASE_URL="https://openrouter.ai/api/v1",
+        SOCIAL_MEDIA_CHATBOT_MAIN_LLM_MODELS=("haiku-model",),
+        SOCIAL_MEDIA_CHATBOT_LLM_API_KEY="groq-key",
+        SOCIAL_MEDIA_CHATBOT_LLM_BASE_URL="https://api.groq.com/openai/v1",
+        SOCIAL_MEDIA_CHATBOT_LLM_MODEL="groq-model",
+        SOCIAL_MEDIA_CHATBOT_LLM_REQUEST_TIMEOUT_SECONDS=45,
+    )
+    @patch(
+        "apps.social_media_chatbot.infrastructure.ai.autogen_chatbot.retrieve_knowledge_context",
+        return_value=[{
+            "title": "Contact page",
+            "url": "https://example.test/contact",
+            "content": "Support phone: 0912 000 0000",
+        }],
+    )
+    def test_every_answer_is_reviewed_by_the_same_model_with_rag_and_history(
+        self, _mock_knowledge
+    ):
+        history = [SimpleNamespace(role="user", content="Previous question")]
+        draft = _FakeAgent(response="Phone: 09120000000")
+        reviewer = _FakeAgent(response="Phone: 0912 000 0000")
+        with patch.object(
+            AutoGenChatbot,
+            "_create_model_client",
+            return_value=_FakeClient(),
+        ) as create_client, patch.object(
+            AutoGenChatbot,
+            "_create_agent",
+            side_effect=[draft, reviewer],
+        ):
+            chatbot = AutoGenChatbot(self._chatbot_config(knowledge_revision=1))
+            answer = asyncio.run(
+                chatbot.chat("Support number?", history=history, source="telegram")
+            )
+            asyncio.run(chatbot.close())
+
+        self.assertEqual(answer, "Phone: 0912 000 0000")
+        self.assertEqual(draft.calls, 1)
+        self.assertEqual(reviewer.calls, 1)
+        self.assertIn("Support phone: 0912 000 0000", draft.tasks[0])
+        self.assertIn("Previous question", reviewer.tasks[0])
+        self.assertIn("Support phone: 0912 000 0000", reviewer.tasks[0])
+        self.assertIn("Phone: 09120000000", reviewer.tasks[0])
+        create_client.assert_called_once_with(
+            "haiku-model", "main-key", "https://openrouter.ai/api/v1"
         )
 
     @override_settings(
@@ -356,7 +457,8 @@ class ChatModelFallbackTests(SimpleTestCase):
         SOCIAL_MEDIA_CHATBOT_LLM_REQUEST_TIMEOUT_SECONDS=45,
     )
     def test_groq_can_run_when_main_chain_is_not_configured(self):
-        fallback = _FakeAgent(response="fallback only answer")
+        fallback_draft = _FakeAgent(response="fallback draft")
+        fallback_review = _FakeAgent(response="fallback only answer")
         with patch.object(
             AutoGenChatbot,
             "_create_model_client",
@@ -364,7 +466,7 @@ class ChatModelFallbackTests(SimpleTestCase):
         ) as create_client, patch.object(
             AutoGenChatbot,
             "_create_agent",
-            return_value=fallback,
+            side_effect=[fallback_draft, fallback_review],
         ):
             chatbot = AutoGenChatbot(self._chatbot_config())
             answer = asyncio.run(chatbot.chat("hello"))
@@ -397,7 +499,10 @@ class ChatModelFallbackTests(SimpleTestCase):
         ), patch.object(
             AutoGenChatbot,
             "_create_agent",
-            return_value=_FakeAgent(response="answer without legacy context"),
+            side_effect=[
+                _FakeAgent(response="draft without legacy context"),
+                _FakeAgent(response="answer without legacy context"),
+            ],
         ):
             chatbot = AutoGenChatbot(config)
             answer = asyncio.run(chatbot.chat("hello"))

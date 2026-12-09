@@ -34,6 +34,12 @@ class ChatbotForm(forms.ModelForm):
             "system_prompt": "پرامپت بات",
             "website_url": "آدرس سایت (اختیاری)",
         }
+        help_texts = {
+            "system_prompt": (
+                "اختیاری؛ فقط دستورهای ویژهٔ همین کسب‌وکار را بنویس. "
+                "اگر خالی باشد، بات از نام و دانش خودش استفاده می‌کند و صنعتی را از پیش فرض نمی‌گیرد."
+            ),
+        }
         widgets = {
             "system_prompt": forms.Textarea(attrs={"rows": 6}),
             "website_url": forms.URLInput(attrs={"dir": "ltr"}),

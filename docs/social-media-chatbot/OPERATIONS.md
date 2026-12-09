@@ -135,6 +135,24 @@ Keep both provider keys in the ignored, mode-600 `.env.social_media_chatbot`
 file; never print or commit them. After changing these values, restart Django,
 the `social_chatbot` worker, and the Telegram supervisor.
 
+## Reply prompts and message formatting
+
+The built-in system prompt is business-neutral. It does not assume Tejran,
+solar products, or any other company or industry. A greeting-only message gets
+a brief greeting without a product or contact pitch. Each bot's configured
+brand, manager instructions, conversation history, and RAG results are supplied
+for that bot only. The model produces a draft response, then the same selected
+model makes one final edit against the same user message and references before
+the response is stored and sent. This review removes repeated introductions,
+irrelevant checklists, unsupported facts, and markup while preserving source
+numbers and URLs.
+
+Telegram sends a sanitized HTML representation: Markdown image links are
+removed, HTTP links use anchors, and phone-like numbers and visible URLs use
+left-to-right marks for stable rendering inside Persian text. Long or
+HTML-rejected messages are sent as plain-text chunks. The bot does not use a
+fixed greeting or a prewritten product questionnaire.
+
 Keep the model runtime in `/opt/tejrun-embeddings/.venv`, separate from the
 shared Django environment used by other apps. Install
 `apps/social_media_chatbot/embedding-requirements.txt` in that virtualenv, then

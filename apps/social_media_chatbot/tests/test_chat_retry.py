@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call, patch
 
 from asgiref.sync import async_to_sync
+from aiogram.enums import ParseMode
 from django.test import SimpleTestCase, TestCase
 
 from apps.social_media_chatbot.application.use_cases.chat import ChatUseCase
@@ -18,6 +19,9 @@ from apps.social_media_chatbot.infrastructure.telegram.bot import (
     _send_response,
     _split_telegram_text,
     _telegram_text_units,
+)
+from apps.social_media_chatbot.infrastructure.telegram.formatting import (
+    render_telegram_response,
 )
 from apps.social_media_chatbot.tasks import process_evolution_message
 
@@ -48,7 +52,7 @@ class ChatUseCaseRetryTests(SimpleTestCase):
             asyncio.run(handler(message))
 
         self.assertEqual(use_case.execute.await_count, 2)
-        message.answer.assert_awaited_once_with("real answer")
+        message.answer.assert_awaited_once_with("real answer", parse_mode=ParseMode.HTML)
         bot_instance.close.assert_awaited()
 
     def test_invalid_html_is_retried_as_plain_text(self):
@@ -65,8 +69,36 @@ class ChatUseCaseRetryTests(SimpleTestCase):
 
         self.assertEqual(
             message.answer.await_args_list,
-            [call("5 < 10 and text"), call("5 < 10 and text", parse_mode=None)],
+            [
+                call("5 &lt; 10 and text", parse_mode=ParseMode.HTML),
+                call("5 < 10 and text", parse_mode=None),
+            ],
         )
+
+    def test_links_and_phone_numbers_keep_their_direction_and_asset_links_are_removed(self):
+        formatted, plain = render_telegram_response(
+            "برای تماس 0912 058 0103 و اطلاعات [صفحهٔ تماس](https://example.test/contact) را ببینید. "
+            "یا https://example.test/faq را باز کنید. "
+            "![🌟](https://fonts.gstatic.com/s/e/notoemoji/17.0/1f31f/32.png)"
+        )
+
+        self.assertIn("\u200e0912 058 0103\u200e", formatted)
+        self.assertIn("\u200e0912 058 0103\u200e", plain)
+        self.assertIn(
+            '<a href="https://example.test/contact">صفحهٔ تماس</a>',
+            formatted,
+        )
+        self.assertIn("صفحهٔ تماس: \u200ehttps://example.test/contact\u200e", plain)
+        self.assertIn(
+            '<a href="https://example.test/faq">\u200ehttps://example.test/faq\u200e</a>',
+            formatted,
+        )
+        self.assertIn("\u200ehttps://example.test/faq\u200e", plain)
+        self.assertNotIn("\u2069", formatted)
+        self.assertNotIn("\u2069", plain)
+        self.assertNotIn("fonts.gstatic.com", formatted)
+        self.assertNotIn("fonts.gstatic.com", plain)
+        self.assertNotIn("**", formatted)
 
     def test_long_telegram_answers_are_split_below_platform_limit(self):
         for text in ("word " * 2000, "🙂 " * 2500):
@@ -83,10 +115,7 @@ class ChatUseCaseRetryTests(SimpleTestCase):
                 message.answer = AsyncMock()
                 asyncio.run(_send_response(message, text))
                 self.assertEqual(message.answer.await_count, len(chunks))
-                self.assertTrue(all(
-                    entry.kwargs == {"parse_mode": None}
-                    for entry in message.answer.await_args_list
-                ))
+        self.assertTrue(all(entry.kwargs == {"parse_mode": None} for entry in message.answer.await_args_list))
 
 
 class ChatExchangePersistenceTests(TestCase):

@@ -15,6 +15,9 @@ from apps.social_media_chatbot.application.retry_policy import retry_delay
 from apps.social_media_chatbot.infrastructure.ai.autogen_chatbot import (
     AutoGenChatbot,
 )
+from apps.social_media_chatbot.infrastructure.telegram.formatting import (
+    render_telegram_response,
+)
 from apps.social_media_chatbot.infrastructure.persistence.repositories.django_chat_memory import (
     DjangoChatMemoryRepository,
 )
@@ -52,20 +55,21 @@ def _split_telegram_text(text: str, limit: int = TELEGRAM_SAFE_MESSAGE_LENGTH) -
 
 
 async def _send_response(message: Message, response: str) -> None:
-    if _telegram_text_units(response) > TELEGRAM_SAFE_MESSAGE_LENGTH:
-        for chunk in _split_telegram_text(response):
+    formatted, plain_text = render_telegram_response(response)
+    if _telegram_text_units(plain_text) > TELEGRAM_SAFE_MESSAGE_LENGTH:
+        for chunk in _split_telegram_text(plain_text):
             await message.answer(chunk, parse_mode=None)
         return
 
     try:
-        await message.answer(response)
+        await message.answer(formatted, parse_mode=ParseMode.HTML)
     except TelegramBadRequest as exc:
         error_text = str(exc).casefold()
         if "parse" in error_text or "entit" in error_text:
-            await message.answer(response, parse_mode=None)
+            await message.answer(plain_text, parse_mode=None)
             return
         if "too long" in error_text:
-            for chunk in _split_telegram_text(response):
+            for chunk in _split_telegram_text(plain_text):
                 await message.answer(chunk, parse_mode=None)
             return
         raise
