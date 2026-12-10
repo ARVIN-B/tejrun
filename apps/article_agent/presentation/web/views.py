@@ -167,10 +167,17 @@ def retry_job(request, job_id):
         job = ArticleJob.objects.select_for_update().get(pk=job.pk)
         if job.status not in {JobStatus.FAILED, JobStatus.CANCELLED}:
             return JsonResponse({"success": False, "error": "This job cannot be retried."}, status=409)
+        checkpoint = job.checkpoint_payload if isinstance(job.checkpoint_payload, dict) else {}
+        reusable_checkpoint = (
+            checkpoint
+            if isinstance(checkpoint.get("final_article"), dict)
+            or job.error_code == "quality_gate_failed"
+            else {}
+        )
         job.status, job.progress, job.current_stage, job.error_message, job.error_code = JobStatus.QUEUED, 0, "Queued", "", ""
         job.execution_version += 1
         job.completed_at = None
-        job.checkpoint_payload = {}
+        job.checkpoint_payload = reusable_checkpoint
         job.result_payload = {}
         job.save(update_fields=["status", "progress", "current_stage", "error_message", "error_code", "execution_version", "completed_at", "checkpoint_payload", "result_payload", "updated_at"])
         execution_version = job.execution_version

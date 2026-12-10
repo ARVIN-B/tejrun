@@ -155,3 +155,31 @@ class QualityGateTests(SimpleTestCase):
 
         self.assertTrue(near_report.checks["word_count_near_target"])
         self.assertFalse(outside_report.checks["word_count_near_target"])
+
+    def test_fifteen_percent_shortfall_is_accepted_even_when_configured_tolerance_is_stricter(self):
+        request = ArticleRequest(
+            "راهنمای پنل خورشیدی",
+            4_000,
+            ["مقدمه"],
+            keywords=["پنل خورشیدی"],
+        )
+        article = {
+            **self.article,
+            "title": request.title,
+            "publication_pack": {
+                **self.article["publication_pack"],
+                "outline": [{"heading": "مقدمه", "purpose": "پاسخ مستقیم به موضوع."}],
+            },
+            "sections": [{
+                "heading": "مقدمه",
+                "content": "پنل خورشیدی " + "واژه " * 3_498,
+                "subheadings": [],
+            }],
+        }
+
+        report = QualityGate(0.05).evaluate(request, article)
+
+        self.assertEqual(report.actual_word_count, 3_500)
+        self.assertFalse(report.checks["word_count_within_tolerance"])
+        self.assertTrue(report.checks["word_count_near_target"])
+        self.assertTrue(report.passed)

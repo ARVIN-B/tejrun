@@ -2,7 +2,7 @@
 
 ## Flow
 
-Each job now uses two whole-article model calls:
+Each job makes two whole-article model calls:
 
 1. `full_article_write` receives the request and produces the complete draft as
    structured JSON. The schema keeps the article title, SEO metadata, requested
@@ -13,21 +13,30 @@ Each job now uses two whole-article model calls:
    pinned to the model that produced the draft, including when a configured
    fallback produced it.
 
+After the self-review, deterministic checks feed up to two targeted
+`full_article_quality_repair` calls. They include the original request, both
+Tejran briefs, the complete article, and the exact failed checks. If a check
+still fails, the best complete article is rendered and saved with visible
+quality warnings; a failed check alone never stops a job. A quality-triggered
+retry reuses its complete checkpoint so it can continue at the repair stage.
+
 The prompt represents the SEO specialist, Persian editor and writer, electrical
 engineer, electrician, and solar specialist as one editorial board. They shape
 the two prompts; the application does not claim that each role returned a
-separate report. A saved draft checkpoint includes a request fingerprint and
-the selected model, so a worker retry can resume at self-review without
-regenerating the draft. A user-triggered retry clears that checkpoint and starts
-again.
+separate report. A saved checkpoint includes a request fingerprint and the
+selected model, so a worker retry can resume without regenerating the draft. A
+user-triggered retry of a quality failure preserves its complete checkpoint and
+resumes at repair.
 
-The output gate checks the requested title and H2 order, metadata lengths,
-the configured word-count tolerance, a stricter 15% target band, the 10,000-word
-ceiling, keyword presence, self-referential roadmaps, and duplicate paragraphs.
-The submitted title is preserved exactly; the model's SEO alternative is kept
-in `meta_title`. The DOCX renderer writes real Word Heading 2 and Heading 3
-styles and separates prose paragraphs. It does not claim to detect or guarantee
-the absence of AI authorship.
+The output gate checks the requested title and H2 order, metadata lengths, a
+15% word-count acceptance band, the 10,000-word ceiling, keyword presence,
+self-referential roadmaps, and duplicate paragraphs. The configured tighter
+word-count preference is diagnostic and cannot reject an article inside the
+15% band. Thus a 3,500-word article for a 4,000-word request is accepted. The
+submitted title is preserved exactly; the model's SEO alternative is kept in
+`meta_title`. The DOCX renderer writes real Word Heading 2 and Heading 3 styles
+and separates prose paragraphs. It does not claim to detect or guarantee the
+absence of AI authorship.
 
 The creation form accepts a title, target word count, audience, headings,
 keywords, and optional brand. Search intent and the free-form specific
@@ -44,22 +53,23 @@ Agent timeout and the matching Redis lease. The local token limiter must allow
 the estimated input plus completion reservation for a single full-article
 request; the provider still enforces the account's own limits.
 
-The maximum accepted request is 10,000 words. The default word-count tolerance
-is 20 percent, with a second publication check requiring the final article to
-land within 15 percent of the requested target. The hard maximum applies
-separately even for a request whose target is 10,000 words. Word count is the
-user's requested editorial constraint, not an SEO ranking formula.
+The maximum accepted request is 10,000 words. The default word-count preference
+is 20 percent; the publication acceptance band is 15 percent. The hard maximum
+applies separately even for a request whose target is 10,000 words. Word count
+is the user's requested editorial constraint, not an SEO ranking formula.
 
 The writer first prepares a longer complete draft using
 `ARTICLE_AGENT_DRAFT_WORD_COUNT_FACTOR` (default `2.0`). For the self-review,
 the pipeline gives the model the measured draft count, target count, safe
-internal range, and per-heading final word budgets. The final gate retains the
-configured tolerance and hard 10,000-word ceiling. The factor is configurable
-from 1.0 to 3.0.
+internal range, and per-heading final word budgets. The final gate uses the 15%
+acceptance band and hard 10,000-word ceiling. The factor is configurable from
+1.0 to 3.0.
 
-Fact-check notes are preserved and surfaced as content warnings in the job
-list. `completed` means the structured-output and editorial quality gates
-passed; it does not mean claims were independently checked against sources.
+Fact-check notes and any unresolved quality checks are preserved and surfaced
+as content warnings in the job list. `completed` means a complete article and
+DOCX were saved after the repair attempts; inspect `quality_report.passed` and
+warnings for any remaining editorial work. It does not mean claims were
+independently checked against sources.
 The current full-article flow has no configured research provider, so current
 tender dates, financial guarantees, technical standards, prices, and vendor
 specifications must not be presented as verified facts without primary-source

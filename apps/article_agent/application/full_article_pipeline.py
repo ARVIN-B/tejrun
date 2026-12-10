@@ -1,4 +1,4 @@
-"""Two-call, whole-article generation and self-review workflow."""
+"""Whole-article authoring, self-review, and quality-repair workflow."""
 
 from __future__ import annotations
 
@@ -581,6 +581,7 @@ class QualityGate:
     """Deterministic publication checks for the one-piece final article."""
 
     NEAR_TARGET_TOLERANCE = 0.15
+    SOFT_WORD_COUNT_CHECK = "word_count_within_tolerance"
 
     def __init__(self, tolerance: float | None = None) -> None:
         self.tolerance = (
@@ -600,7 +601,7 @@ class QualityGate:
         body = article_body_text(article)
         normalized_body = WordCounter.normalize(body).casefold()
         actual_words = article_word_count(article)
-        near_target_tolerance = min(self.NEAR_TARGET_TOLERANCE, self.tolerance)
+        near_target_tolerance = self.NEAR_TARGET_TOLERANCE
         actual_headings = [section["heading"] for section in article["sections"]]
         requested_headings = list(request.headings)
         headings_match = (
@@ -716,7 +717,13 @@ class QualityGate:
             "keywords_used_naturally": keywords_covered,
         }
         return QualityReport(
-            passed=all(checks.values()),
+            # The configured exactness preference is diagnostic. The user's
+            # explicit 15% acceptance band is the publication threshold.
+            passed=all(
+                passed
+                for name, passed in checks.items()
+                if name != self.SOFT_WORD_COUNT_CHECK
+            ),
             target_word_count=request.word_count,
             actual_word_count=actual_words,
             tolerance=self.tolerance,
@@ -727,7 +734,9 @@ class QualityGate:
 
 
 class FullArticlePipeline:
-    """Write the entire article once, then self-review and return the final."""
+    """Write and review a complete article, then repair quality findings."""
+
+    MAX_QUALITY_REPAIR_ATTEMPTS = 2
 
     def __init__(
         self,
@@ -756,8 +765,12 @@ class FullArticlePipeline:
         checkpoint = checkpoint if isinstance(checkpoint, dict) else {}
         draft = None
         final = None
-        draft_model = None
+        draft_model = checkpoint.get("draft_model")
+        quality_repair_attempts = 0
         if checkpoint.get("request_fingerprint") == fingerprint:
+            quality_repair_attempts = checkpoint.get("quality_repair_attempts", 0)
+            if not isinstance(quality_repair_attempts, int) or quality_repair_attempts < 0:
+                quality_repair_attempts = 0
             try:
                 if checkpoint.get("final_article"):
                     final = _parse_article(
@@ -841,9 +854,80 @@ class FullArticlePipeline:
             final,
             allowed_internal_urls=brief_context.urls,
         )
-        if not report.passed:
-            failed_checks = [name for name, passed in report.checks.items() if not passed]
-            raise PipelineQualityError("article_quality_gate_failed:" + ",".join(failed_checks))
+        for attempt in range(
+            quality_repair_attempts + 1,
+            self.MAX_QUALITY_REPAIR_ATTEMPTS + 1,
+        ):
+            if report.passed:
+                break
+            await self._ensure_not_cancelled()
+            await self.update_stage(
+                "quality_check",
+                min(95, 92 + attempt),
+                f"Improving article quality (pass {attempt}/{self.MAX_QUALITY_REPAIR_ATTEMPTS})",
+                0,
+            )
+            response = await self.llm.generate(
+                self._quality_repair_prompt(
+                    request,
+                    final,
+                    report,
+                    brief_context=brief_context,
+                ),
+                operation="full_article_quality_repair",
+                output_tokens=review_output_tokens,
+                response_format=_RESPONSE_FORMAT,
+                **({"preferred_model": draft_model} if draft_model else {}),
+            )
+            try:
+                repaired = _parse_article(
+                    response,
+                    request=request,
+                    brief_context=brief_context,
+                )
+            except PipelineQualityError:
+                # A failed optional repair must not discard the last complete
+                # article or turn a quality warning into a terminal job error.
+                quality_repair_attempts = attempt
+                await self.persist_checkpoint({
+                    "request_fingerprint": fingerprint,
+                    "tejrun_brief_fingerprint": brief_context.fingerprint,
+                    "full_article_draft": draft or checkpoint.get("full_article_draft"),
+                    "draft_model": draft_model,
+                    "final_article": final,
+                    "quality_repair_attempts": quality_repair_attempts,
+                })
+                continue
+
+            final = repaired
+            final["title"] = request.title
+            quality_repair_attempts = attempt
+            report = self.quality_gate.evaluate(
+                request,
+                final,
+                allowed_internal_urls=brief_context.urls,
+            )
+            await self.persist_checkpoint({
+                "request_fingerprint": fingerprint,
+                "tejrun_brief_fingerprint": brief_context.fingerprint,
+                "full_article_draft": draft or checkpoint.get("full_article_draft"),
+                "draft_model": draft_model,
+                "final_article": final,
+                "quality_repair_attempts": quality_repair_attempts,
+            })
+
+        unresolved_quality_checks = [
+            name for name, passed in report.checks.items()
+            if not passed and name != QualityGate.SOFT_WORD_COUNT_CHECK
+        ]
+        quality_warnings = []
+        if unresolved_quality_checks:
+            quality_warnings.append(
+                "پس از بازبینی تکمیلی، بعضی معیارهای کنترل کیفیت هنوز کامل تأمین نشدند: "
+                + "، ".join(unresolved_quality_checks)
+                + ". نسخهٔ کامل مقاله برای استفادهٔ کاربر آماده شد."
+            )
+            report.warnings = list(dict.fromkeys([*report.warnings, *quality_warnings]))
 
         roles = self._review_roles()
         publication_pack = final["publication_pack"]
@@ -863,12 +947,17 @@ class FullArticlePipeline:
             },
             "specialist_reviews": [],
             "editorial_review": {
-                "passed": True,
+                "passed": report.passed,
                 "review_type": "full_article_self_review_with_expert_roles",
                 "review_board": [ROLE_LABELS_FA.get(role, role) for role in roles],
                 "fact_check_notes": final["fact_check_notes"],
+                "quality_repair_attempts": quality_repair_attempts,
+                "quality_warnings": quality_warnings,
             },
-            "content_warnings": final["fact_check_notes"],
+            "content_warnings": list(dict.fromkeys([
+                *final["fact_check_notes"],
+                *quality_warnings,
+            ])),
         }
         await self.update_stage("rendering", 97, "Rendering article files", 0)
         document = self.renderer.generate(article)
@@ -973,16 +1062,11 @@ class FullArticlePipeline:
         draft_json = json.dumps(draft, ensure_ascii=False, separators=(",", ":"))
         link_map = brief_context.link_map_text() or "در بریف URL مجاز ثبت نشده است؛ لینک داخلی پیشنهاد نده."
         draft_words = article_word_count(draft)
-        minimum_words = math.floor(
-            request.word_count * (1 - settings.ARTICLE_AGENT_WORD_COUNT_TOLERANCE)
-        )
+        review_tolerance = QualityGate.NEAR_TARGET_TOLERANCE
+        minimum_words = math.floor(request.word_count * (1 - review_tolerance))
         maximum_words = min(
             10_000,
-            math.ceil(request.word_count * (1 + settings.ARTICLE_AGENT_WORD_COUNT_TOLERANCE)),
-        )
-        review_tolerance = min(
-            QualityGate.NEAR_TARGET_TOLERANCE,
-            settings.ARTICLE_AGENT_WORD_COUNT_TOLERANCE,
+            math.ceil(request.word_count * (1 + review_tolerance)),
         )
         review_minimum_words = math.ceil(request.word_count * (1 - review_tolerance))
         review_maximum_words = min(
@@ -1040,3 +1124,48 @@ class FullArticlePipeline:
 پیش‌نویس کامل برای بازبینی:
 {draft_json}
 """
+
+    @staticmethod
+    def _quality_repair_prompt(
+        request: ArticleRequest,
+        article: dict[str, Any],
+        report: QualityReport,
+        *,
+        brief_context: TejrunBriefContext | None = None,
+    ) -> str:
+        """Use publication checks as targeted editorial feedback, never a stop."""
+        base_prompt = FullArticlePipeline._review_prompt(
+            request,
+            article,
+            brief_context=brief_context,
+        )
+        failed_checks = [
+            name for name, passed in report.checks.items()
+            if not passed and name != QualityGate.SOFT_WORD_COUNT_CHECK
+        ]
+        accepted_minimum = math.floor(
+            request.word_count * (1 - QualityGate.NEAR_TARGET_TOLERANCE)
+        )
+        accepted_maximum = min(
+            10_000,
+            math.ceil(request.word_count * (1 + QualityGate.NEAR_TARGET_TOLERANCE)),
+        )
+        feedback = {
+            "failed_checks": failed_checks,
+            "target_word_count": request.word_count,
+            "measured_word_count": report.actual_word_count,
+            "accepted_word_count_range": [accepted_minimum, accepted_maximum],
+            "meta_title_characters": len(article.get("meta_title", "")),
+            "meta_description_characters": len(article.get("meta_description", "")),
+        }
+        return (
+            base_prompt
+            + "\n\nاین مرحله برای اصلاح هدفمند مقاله است؛ شکست یک معیار نباید باعث توقف یا حذف مقاله شود. "
+            "فقط موارد فهرست‌شده را در نسخهٔ کامل اصلاح کن و بخش‌های درست را نگه دار. "
+            "اگر حجم بدنه بیرون بازهٔ پذیرفته‌شده است، با توضیح فنی و کاربردی مرتبط آن را به بازه برسان؛ "
+            "جملهٔ تکراری یا پرکننده اضافه نکن. برای هدف ۴۰۰۰ کلمه، ۳۵۰۰ کلمه در بازهٔ پذیرفته‌شده است. "
+            "متاتایتل باید حداکثر ۶۰ و متادیسکریپشن حداکثر ۱۶۰ نویسه داشته باشد. "
+            "بریف‌های تجران، اطلاعات ورودی، هدینگ‌های درخواستی و محدودیت ادعاهای تأییدنشده همچنان ملاک‌اند. "
+            "فقط JSON کامل مطابق schema خروجی بده؛ حتی اگر همهٔ معیارها قابل اصلاح نبودند، بهترین نسخهٔ کامل را برگردان.\n"
+            f"گزارش ساخت‌یافتهٔ کنترل کیفیت:\n{json.dumps(feedback, ensure_ascii=False, separators=(',', ':'))}"
+        )

@@ -122,10 +122,10 @@ class ExecutionPathTests(TransactionTestCase):
     @patch(
         "apps.article_agent.tasks.ArticleJobExecutionService.execute",
         side_effect=PipelineQualityError(
-            "article_quality_gate_failed:section_reviews_passed"
+            "article_output_invalid_json:line=1"
         ),
     )
-    def test_quality_gate_failure_is_terminal_and_classified_for_the_dashboard(self, execute) -> None:
+    def test_invalid_article_output_is_not_mislabeled_as_a_quality_gate_failure(self, execute) -> None:
         self.job.celery_task_id = "quality-failed-task"
         self.job.save(update_fields=["celery_task_id"])
 
@@ -136,10 +136,10 @@ class ExecutionPathTests(TransactionTestCase):
         execute.assert_called_once_with(self.job.pk, task_id="quality-failed-task")
         self.job.refresh_from_db()
         self.assertEqual(self.job.status, JobStatus.FAILED)
-        self.assertEqual(self.job.error_code, "quality_gate_failed")
+        self.assertEqual(self.job.error_code, "generation_error")
         self.assertEqual(
             self.job.error_message,
-            "PipelineQualityError: article_quality_gate_failed:section_reviews_passed",
+            "PipelineQualityError: article_output_invalid_json:line=1",
         )
         self.assertIsNotNone(self.job.completed_at)
 
@@ -199,7 +199,11 @@ class ExecutionPathTests(TransactionTestCase):
         ))
         self.job.refresh_from_db()
         row = self.job.article.sections.get(position=0)
-        self.assertEqual(row.review_payload, {"passed": True, "review_scope": "full_article_self_review"})
+        self.assertEqual(row.review_payload, {
+            "passed": True,
+            "review_scope": "full_article_self_review",
+            "quality_warnings": [],
+        })
         self.assertIn("### A child heading", row.content)
         self.assertEqual(self.job.checkpoint_payload, {})
         self.assertEqual(self.job.status, JobStatus.COMPLETED)
@@ -207,6 +211,7 @@ class ExecutionPathTests(TransactionTestCase):
     def test_job_state_machine_rejects_illegal_terminal_resurrection(self) -> None:
         self.assertTrue(JobStatus.can_transition(JobStatus.QUEUED, JobStatus.PLANNING))
         self.assertTrue(JobStatus.can_transition(JobStatus.WRITING, JobStatus.CANCEL_REQUESTED))
+        self.assertTrue(JobStatus.can_transition(JobStatus.WRITING, JobStatus.QUALITY_CHECK))
         self.assertFalse(JobStatus.can_transition(JobStatus.COMPLETED, JobStatus.WRITING))
 
     def test_rate_limit_classifier_detects_429(self) -> None:

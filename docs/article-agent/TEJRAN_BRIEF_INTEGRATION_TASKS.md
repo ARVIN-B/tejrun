@@ -5,10 +5,10 @@ Updated: 2026-12-06
 ## Scope
 
 Apply the supplied `briefs/1.md` brand/content guide and `briefs/2.md` article
-brief standard to `apps/article_agent`. Keep the two-call full-article flow,
-the 10,000-word ceiling, the current user form, and all other applications
-unchanged. The removed search-intent and free-form specific-information inputs
-stay removed.
+brief standard to `apps/article_agent`. Keep whole-article writing and review,
+allow targeted quality-repair calls, retain the 10,000-word ceiling and current
+user form, and leave all other applications unchanged. The removed search-
+intent and free-form specific-information inputs stay removed.
 
 ## What the two briefs require
 
@@ -33,7 +33,9 @@ article request
     -> read and version both Tejran briefs
     -> one full structured write: article + publishing package
     -> one full self-review: article + package against the same briefs
+    -> check quality and make up to two targeted full-article repairs if needed
     -> validate fields, H2s, keywords and approved internal URLs
+    -> save the best complete article even when advisory checks remain
     -> persist the JSON package with the article and render the DOCX
     -> show SEO, links, Alt text and source warnings in the job dashboard
 ```
@@ -79,9 +81,11 @@ as a user-facing input.
   must remain empty unless verified source URLs are supplied; the model cannot
   create evidence by naming a source. Specific unresolved claims stay visible
   as content warnings.
-- The article still uses one complete write call followed by one complete
-  review call. Brief fields do not become article prose or add another model
-  call.
+- The article still starts with one complete write and one complete review
+  call. If the quality report has blocking findings, up to two full-article
+  repair calls use the same request and both briefs. Remaining quality findings
+  are saved as warnings and do not block the article or DOCX. Brief fields do
+  not become article prose.
 - Before restart, the article-generation broker queue was empty and the worker
   reported no active or reserved task. Two database jobs remain in old
   `queued`/`cancel_requested` states from October 2026; neither has a queued

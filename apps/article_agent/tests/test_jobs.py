@@ -204,3 +204,57 @@ class ArticleJobEndpointTests(TestCase):
         self.assertEqual(job.execution_version, 5)
         apply_async.assert_called_once_with(args=[job.pk], task_id=job.celery_task_id, queue="article_generation")
         self.assertTrue(job.celery_task_id)
+
+    @patch("apps.article_agent.presentation.web.views.generate_article_task.apply_async")
+    def test_quality_failed_retry_keeps_the_complete_checkpoint_for_targeted_repair(self, apply_async) -> None:
+        article = Article.objects.create(
+            owner=self.user, title="Quality retry", word_count=2000,
+            headings=["مقدمه", "بخش فنی"], keywords=["پنل خورشیدی"],
+        )
+        checkpoint = {
+            "request_fingerprint": "request-fingerprint",
+            "draft_model": "test-model",
+            "final_article": {"title": "Quality retry", "sections": []},
+        }
+        job = ArticleJob.objects.create(
+            article=article,
+            status=JobStatus.FAILED,
+            error_code="quality_gate_failed",
+            checkpoint_payload=checkpoint,
+            execution_version=3,
+        )
+
+        response = self.client.post(reverse("article_job_retry", args=[job.pk]))
+
+        self.assertEqual(response.status_code, 200)
+        job.refresh_from_db()
+        self.assertEqual(job.status, JobStatus.QUEUED)
+        self.assertEqual(job.execution_version, 4)
+        self.assertEqual(job.checkpoint_payload, checkpoint)
+        apply_async.assert_called_once_with(args=[job.pk], task_id=job.celery_task_id, queue="article_generation")
+
+    @patch("apps.article_agent.presentation.web.views.generate_article_task.apply_async")
+    def test_retry_with_a_complete_article_checkpoint_keeps_it_after_non_quality_error(self, apply_async) -> None:
+        article = Article.objects.create(
+            owner=self.user, title="Checkpoint retry", word_count=2000,
+            headings=["مقدمه", "بخش فنی"], keywords=["نمونه"],
+        )
+        checkpoint = {
+            "request_fingerprint": "request-fingerprint",
+            "draft_model": "test-model",
+            "final_article": {"title": "Checkpoint retry", "sections": [{"heading": "مقدمه"}]},
+        }
+        job = ArticleJob.objects.create(
+            article=article,
+            status=JobStatus.FAILED,
+            error_code="generation_error",
+            checkpoint_payload=checkpoint,
+        )
+
+        response = self.client.post(reverse("article_job_retry", args=[job.pk]))
+
+        self.assertEqual(response.status_code, 200)
+        job.refresh_from_db()
+        self.assertEqual(job.status, JobStatus.QUEUED)
+        self.assertEqual(job.checkpoint_payload, checkpoint)
+        apply_async.assert_called_once_with(args=[job.pk], task_id=job.celery_task_id, queue="article_generation")

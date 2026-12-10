@@ -42,7 +42,10 @@ class JobStatus(models.TextChoices):
             cls.QUEUED: {cls.PLANNING},
             cls.PLANNING: {cls.RESEARCHING, cls.WRITING},
             cls.RESEARCHING: {cls.WRITING},
-            cls.WRITING: {cls.REVIEWING, cls.FINAL_REVIEW},
+            # A retry can resume from a checkpoint containing the complete
+            # reviewed article, in which case writing advances directly to
+            # the final quality check.
+            cls.WRITING: {cls.REVIEWING, cls.FINAL_REVIEW, cls.QUALITY_CHECK},
             cls.REVIEWING: {cls.REVISING, cls.WRITING, cls.FINAL_REVIEW},
             cls.REVISING: {cls.REVIEWING, cls.WRITING},
             cls.FINAL_REVIEW: {cls.EDITING, cls.QUALITY_CHECK},

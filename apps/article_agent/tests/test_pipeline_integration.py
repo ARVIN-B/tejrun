@@ -50,18 +50,31 @@ def article_payload(*, second_content="six seven eight nine ten eleven twelve th
 
 
 class FakeLlm:
-    def __init__(self, *, review_error=None):
+    def __init__(
+        self,
+        *,
+        payload=None,
+        review_payload=None,
+        quality_repair_outputs=None,
+        review_error=None,
+    ):
         self.calls = []
         self.last_model = None
         self.review_error = review_error
-        self.payload = article_payload()
+        self.payload = payload or article_payload()
+        self.review_payload = review_payload or self.payload
+        self.quality_repair_outputs = list(quality_repair_outputs or [])
 
     async def generate(self, prompt, **kwargs):
         self.calls.append((prompt, kwargs))
         self.last_model = kwargs.get("preferred_model") or "test-model"
         if kwargs["operation"] == "full_article_review" and self.review_error:
             raise self.review_error
-        return json.dumps(self.payload, ensure_ascii=False)
+        if kwargs["operation"] == "full_article_quality_repair" and self.quality_repair_outputs:
+            output = self.quality_repair_outputs.pop(0)
+            return output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)
+        payload = self.review_payload if kwargs["operation"] == "full_article_review" else self.payload
+        return json.dumps(payload, ensure_ascii=False)
 
 
 class FakeRenderer:
@@ -102,7 +115,7 @@ class FullArticlePipelineTests(SimpleTestCase):
             language="en",
         )
 
-    def pipeline(self, llm, renderer, checkpoints=None):
+    def pipeline(self, llm, renderer, checkpoints=None, quality_gate=None):
         checkpoints = checkpoints if checkpoints is not None else []
 
         async def persist(checkpoint):
@@ -114,7 +127,7 @@ class FullArticlePipelineTests(SimpleTestCase):
             update_stage=async_noop,
             persist_checkpoint=persist,
             cancelled=not_cancelled,
-            quality_gate=QualityGate(0.0),
+            quality_gate=quality_gate if quality_gate is not None else QualityGate(0.0),
         )
 
     def test_writes_and_reviews_the_complete_article_in_exactly_two_model_calls(self):
@@ -146,6 +159,53 @@ class FullArticlePipelineTests(SimpleTestCase):
         self.assertEqual(renderer.article["seo_metadata"]["slug"], "complete-article")
         self.assertEqual(renderer.article["seo_metadata"]["outline"][0]["heading"], "Introduction")
         self.assertEqual(result.document, b"docx-bytes")
+
+    def test_quality_failures_trigger_targeted_model_repair_and_do_not_stop_generation(self):
+        short_payload = article_payload(second_content="six seven")
+        llm = FakeLlm(
+            payload=short_payload,
+            review_payload=short_payload,
+            quality_repair_outputs=[article_payload()],
+        )
+        renderer = FakeRenderer()
+
+        result = asyncio.run(
+            self.pipeline(llm, renderer, quality_gate=QualityGate(0.15)).run(self.request)
+        )
+
+        self.assertTrue(result.quality_report.passed)
+        self.assertEqual(
+            [call[1]["operation"] for call in llm.calls],
+            ["full_article_write", "full_article_review", "full_article_quality_repair"],
+        )
+        repair_prompt = llm.calls[-1][0]
+        self.assertIn("شکست یک معیار نباید باعث توقف یا حذف مقاله شود", repair_prompt)
+        self.assertIn("مرجع برند و بریف تجران", repair_prompt)
+        self.assertIn("word_count_near_target", repair_prompt)
+        self.assertEqual(renderer.article["editorial_review"]["quality_repair_attempts"], 1)
+
+    def test_unrepairable_quality_report_is_returned_as_warning_with_a_complete_document(self):
+        short_payload = article_payload(second_content="six seven")
+        llm = FakeLlm(
+            payload=short_payload,
+            review_payload=short_payload,
+            quality_repair_outputs=["not json", "still not json"],
+        )
+        renderer = FakeRenderer()
+
+        result = asyncio.run(
+            self.pipeline(llm, renderer, quality_gate=QualityGate(0.15)).run(self.request)
+        )
+
+        self.assertFalse(result.quality_report.passed)
+        self.assertTrue(result.document)
+        self.assertIsNotNone(renderer.article)
+        self.assertEqual(renderer.article["editorial_review"]["passed"], False)
+        self.assertTrue(renderer.article["content_warnings"])
+        self.assertEqual(
+            [call[1]["operation"] for call in llm.calls].count("full_article_quality_repair"),
+            FullArticlePipeline.MAX_QUALITY_REPAIR_ATTEMPTS,
+        )
 
     def test_unapproved_links_and_unverified_sources_are_removed_from_publication_pack(self):
         context = load_tejrun_brief_context()
@@ -209,7 +269,7 @@ class FullArticlePipelineTests(SimpleTestCase):
             prompt = FullArticlePipeline._review_prompt(request, article_payload())
 
         self.assertIn("بازهٔ امن 1,700 تا 2,300", prompt)
-        self.assertIn("بازهٔ 1,600 تا 2,400", prompt)
+        self.assertIn("بازهٔ 1,700 تا 2,300", prompt)
 
     def test_article_request_enforces_the_ten_thousand_word_ceiling(self):
         with self.assertRaisesRegex(ValueError, "10,000 or fewer"):

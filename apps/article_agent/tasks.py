@@ -57,6 +57,13 @@ def _is_transient_provider_error(error: Exception) -> bool:
     )
 
 
+def _is_quality_gate_failure(error: Exception) -> bool:
+    return (
+        isinstance(error, PipelineQualityError)
+        and str(error).startswith("article_quality_gate_failed:")
+    )
+
+
 def _retry_delay(error: Exception, retry_number: int) -> int:
     delay = settings.ARTICLE_AGENT_RETRY_BACKOFF_SECONDS
     if isinstance(error, RateLimitExceeded):
@@ -169,7 +176,7 @@ def generate_article_task(self, job_id: int) -> None:
         logger.exception("Article job %s failed; diagnostics=%s", job_id, _error_details(error))
         error_code = (
             "quality_gate_failed"
-            if isinstance(error, PipelineQualityError)
+            if _is_quality_gate_failure(error)
             else "provider_error"
             if _is_transient_provider_error(error)
             else "generation_error"

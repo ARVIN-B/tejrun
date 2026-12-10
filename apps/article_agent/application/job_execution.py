@@ -128,7 +128,11 @@ class ArticleJobExecutionService:
                 if job.execution_version != execution_version or job.status == JobStatus.CANCEL_REQUESTED:
                     return
                 ArticleSection.objects.filter(article_id=article_id).delete()
-                review = {"passed": True, "review_scope": "full_article_self_review"}
+                review = {
+                    "passed": bool(report.get("passed", True)),
+                    "review_scope": "full_article_self_review",
+                    "quality_warnings": report.get("warnings", []),
+                }
                 ArticleSection.objects.bulk_create([
                     ArticleSection(
                         article_id=article_id,
